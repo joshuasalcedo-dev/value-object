@@ -7,7 +7,7 @@ email address, to the tables in a page of OCR, to a whole bill, invoice or recei
 <dependency>
     <groupId>io.joshuasalcedo</groupId>
     <artifactId>value-object</artifactId>
-    <version>0.1.0</version>
+    <version>2.0.0</version>
 </dependency>
 ```
 

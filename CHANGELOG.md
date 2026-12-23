@@ -3,7 +3,7 @@
 All notable changes to this library. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/). Until 1.0.0, a minor version may change the API.
 
-## [Unreleased] — 0.2.0
+## [2.0.0] — 2026-12-23
 
 ### Packages (breaking: imports change)
 - `core` holds the contract: `ValueObject`, `ValueObjectException` (was `exception`), `Found`, `Count`, `Rule`, `Check`
