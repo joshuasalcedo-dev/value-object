@@ -3,6 +3,29 @@
 All notable changes to this library. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/). Until 1.0.0, a minor version may change the API.
 
+## [Unreleased] — 2.0.1
+
+### Fixed
+- `TableDetector` gives two tables when they are below each other and their columns line up, but the second has a header
+  of its own. They came out as one.
+
+- A page that repeats the same labels for every record (a list of cards: `AMOUNT  FEE  NET` with the values under them) is
+  one table with a row per card. Every card came out as a table.
+
+### Added
+- `Table.continuedBy` puts a table back together that a page break cut, also in the middle of a row.
+- `Pdf.open` reads a PDF one page at a time (`Pdf.Document`, `Pdf.Page`: text, tables, whether it was scanned) and keeps
+  no page in memory.
+
+### Demo
+- **Add files** reads single files too, and **Stop** leaves the rest unread. Files can be dropped on the window.
+- Tables, values and progress show page by page. Text and tables are kept on disk, not in memory, until the app closes.
+- A table that goes on over several pages is one table in the list.
+- Scanned PDFs are read several pages at the same time.
+- **Tables** shows the page and what the columns hold, and saves a table as CSV. The tables of a PDF come from where its
+  words are, page by page.
+- A folder without a bill, invoice or receipt opens. It failed before.
+
 ## [2.0.0] — 2026-12-23
 
 ### Packages (breaking: imports change)

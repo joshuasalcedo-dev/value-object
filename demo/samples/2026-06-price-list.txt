@@ -1,0 +1,10 @@
+PALMA HARDWARE, prices of June 2026
+
+Item                    Price
+Paint, white 4L         890.00 PHP
+Brush set               245.00 PHP
+Masking tape            55.00 PHP
+
+Branch                  Email
+Cebu City               cebu@palma.example
+Davao City              davao@palma.example

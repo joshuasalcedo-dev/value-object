@@ -1,8 +1,10 @@
 package io.joshuasalcedo.valueobject.extract;
 
+import io.joshuasalcedo.valueobject.core.ValueObject;
 import io.joshuasalcedo.valueobject.core.ValueObjectException;
 import io.joshuasalcedo.valueobject.extract.Ocr;
 import io.joshuasalcedo.valueobject.table.Layout;
+import io.joshuasalcedo.valueobject.table.Table;
 import io.joshuasalcedo.valueobject.table.TableDetector;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -35,6 +37,14 @@ import java.util.List;
  * }
  * }</pre>
  *
+ * <p>{@link #open} reads a long PDF one page at a time, keeping none of them:
+ *
+ * <pre>{@code
+ * try (Pdf.Document pdf = Pdf.open(Path.of("report.pdf"))) {
+ *     for (int n = 1; n <= pdf.pages(); n++) save(pdf.page(n, null).tables());
+ * }
+ * }</pre>
+ *
  * <p>Needs {@code org.apache.pdfbox:pdfbox} (3.x), an optional dependency of this library: add it to read PDFs.
  * Pages are separated by a form feed ({@code \f}) between blank lines.
  *
@@ -49,6 +59,99 @@ public final class Pdf {
     private static final int SCAN_BELOW_WORDS = 3;
 
     private Pdf() {}
+
+    /**
+     * Opens a PDF to read it one page at a time.
+     *
+     * @param pdf the file
+     * @return the open PDF, to close when done
+     * @throws ValueObjectException if it cannot be read (not a PDF, or locked with a password)
+     */
+    public static Document open(Path pdf) {
+        if (pdf == null || !Files.isRegularFile(pdf)) throw new ValueObjectException("No PDF at " + pdf);
+        try {
+            return new Document(pdf, Loader.loadPDF(pdf.toFile()));
+        } catch (InvalidPasswordException e) {
+            throw new ValueObjectException("The PDF is locked with a password: " + pdf.getFileName());
+        } catch (IOException e) {
+            throw unreadable(pdf, e);
+        }
+    }
+
+    private static ValueObjectException unreadable(Path pdf, IOException e) {
+        return new ValueObjectException("Not a readable PDF: " + pdf.getFileName() + " (" + e.getMessage() + ")", e);
+    }
+
+    /**
+     * One page of a PDF.
+     *
+     * @param number  the page, from 1
+     * @param text    its text, laid out as on the page
+     * @param tables  its tables: from where its words are, or from its text when it is a scan
+     * @param scanned whether it was read with OCR
+     */
+    public record Page(int number, String text, List<Table> tables, boolean scanned) {
+
+        /** Copies the tables. */
+        public Page {
+            tables = List.copyOf(tables);
+        }
+    }
+
+    /**
+     * An open PDF, read one page at a time. It keeps no page and no image it has read. Not for concurrent use: to read
+     * pages at the same time, open the file once per thread, each with an {@link Ocr} of its own.
+     */
+    public static final class Document implements AutoCloseable {
+
+        private final Path file;
+        private final PDDocument doc;
+
+        private Document(Path file, PDDocument doc) {
+            this.file = file;
+            this.doc = doc;
+            // PDFBox would keep every image it decoded
+            doc.setResourceCache(null);
+        }
+
+        /** {@return how many pages it has} */
+        public int pages() {
+            return doc.getNumberOfPages();
+        }
+
+        /**
+         * Reads one page.
+         *
+         * @param number the page, from 1
+         * @param ocr    OCR for a scanned page, or null to leave it empty
+         * @return the page
+         * @throws ValueObjectException if there is no such page, or it cannot be read
+         */
+        public Page page(int number, @Nullable Ocr ocr) {
+            if (number < 1 || number > pages()) throw new ValueObjectException("No page " + number + " in " + file.getFileName());
+            try {
+                List<TableDetector.Word> words = words(doc, number);
+                if (words.size() >= SCAN_BELOW_WORDS || ocr == null) {
+                    return new Page(number, Layout.text(words), TableDetector.detect(number, words), false);
+                }
+                String text = ocr.text(render(doc, number));
+                List<Table> tables = ValueObject.tables(text).stream().map(t -> new Table(number, t.firstLine(), t.lastLine(),
+                        t.hasHeader(), t.columns(), t.rows(), t.text())).toList();
+                return new Page(number, text, tables, true);
+            } catch (IOException e) {
+                throw unreadable(file, e);
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                doc.close();
+            } catch (IOException e) {
+                throw unreadable(file, e);
+            }
+        }
+    }
 
     /**
      * Reads a PDF's text layer; scanned pages come back empty.

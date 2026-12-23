@@ -53,7 +53,22 @@ def bill(no, date, period, due, account, holder, address, charges):
     return "\n".join(lines) + "\n"
 
 
+# Two tables below each other whose columns line up: the second header makes them two.
+PRICE_LIST = """PALMA HARDWARE, prices of June 2026
+
+Item                    Price
+Paint, white 4L         890.00 PHP
+Brush set               245.00 PHP
+Masking tape            55.00 PHP
+
+Branch                  Email
+Cebu City               cebu@palma.example
+Davao City              davao@palma.example
+"""
+
+
 DOCS = {
+    "2026-06-price-list": PRICE_LIST,
     "2026-01-store-sunrise": store("004501", "2026-01-12", "SUNRISE MART", "18 Rizal Street", "Davao City",
                                    [("Rice, 5 kg", 1, 320.0), ("Cooking Oil 1L", 2, 115.0), ("Eggs (dozen)", 1, 105.0)], 1000.0),
     "2026-02-store-sunrise": store("004877", "2026-02-09", "SUNRISE MART", "18 Rizal Street", "Davao City",

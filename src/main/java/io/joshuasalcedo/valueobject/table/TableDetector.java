@@ -44,7 +44,10 @@ import java.util.stream.Collectors;
  *   <li>The first row is the header when none of its cells is a number or a value object; a second such row whose
  *       cells sit over the typed columns is the rest of the header ({@code "Unit"} over {@code "Price"}).</li>
  * </ol>
- * A candidate needs at least two columns and two rows that use them, so prose with a double space is not a table.
+ * A page that repeats the same labels with one row of values under them each time is a list of cards: one table, a card
+ * a row.
+ *
+ * <p>A candidate needs at least two columns and two rows that use them, so prose with a double space is not a table.
  *
  * @author JoshuaSalcedo
  */
@@ -115,14 +118,14 @@ public final class TableDetector {
     // ── Reading the input ─────────────────────────────────────────────────
 
     /** A cell: its text and horizontal extent. */
-    private record Cell(String text, double x, double right) {
+    record Cell(String text, double x, double right) {
         double overlap(double left, double r) {
             return Math.min(right, r) - Math.max(x, left);
         }
     }
 
     /** A line of cells; {@code gapBefore} when a blank line (or a wide gap) comes before it. */
-    private record Line(int number, List<Cell> cells, boolean gapBefore, boolean rule, double y) {
+    record Line(int number, List<Cell> cells, boolean gapBefore, boolean rule, double y) {
 
         /** A line of plain text: its y is its number. */
         Line(int number, List<Cell> cells, boolean gapBefore, boolean rule) {
@@ -293,7 +296,28 @@ public final class TableDetector {
 
     // ── Finding tables ────────────────────────────────────────────────────
 
+    /** A list of cards is one table; what is above and below it is read on its own. */
     private static List<Table> tables(int page, List<Line> lines, boolean positioned) {
+        Optional<Cards.Found> cards = Cards.find(page, lines, unit(lines, positioned));
+        if (cards.isEmpty()) return plainTables(page, lines, positioned);
+        // the page's own header (a time and a title) can look like two rows: without an amount it is no table here
+        List<Table> out = new ArrayList<>(plainTables(page, lines.subList(0, cards.get().from()), positioned).stream()
+                .filter(t -> t.hasHeader() || t.height() > 2 || t.rows().stream().flatMap(List::stream).anyMatch(TableDetector::isAmount))
+                .toList());
+        out.add(cards.get().table());
+        out.addAll(tables(page, lines.subList(cards.get().to(), lines.size()), positioned));
+        return out;
+    }
+
+    /** One character's width in the lines' units: 1 in plain text; pixels or points for word boxes. */
+    private static double unit(List<Line> lines, boolean positioned) {
+        if (!positioned) return 1;
+        double[] widths = lines.stream().flatMap(l -> l.cells().stream())
+                .filter(c -> c.text().length() >= 2).mapToDouble(c -> (c.right() - c.x()) / c.text().length()).sorted().toArray();
+        return widths.length > 0 ? Math.max(1, widths[widths.length / 2]) : 1;
+    }
+
+    private static List<Table> plainTables(int page, List<Line> lines, boolean positioned) {
         // 1. candidate blocks: runs of lines with two or more cells (a one-cell line inside may be a wrapped cell)
         List<List<Line>> blocks = new ArrayList<>();
         List<Line> block = new ArrayList<>();
@@ -312,20 +336,15 @@ public final class TableDetector {
         }
         close(block, blocks);
 
-        // one character's width in the lines' units (1 in plain text; pixels or points for word boxes)
-        double unit = 1;
-        if (positioned) {
-            double[] widths = lines.stream().flatMap(l -> l.cells().stream())
-                    .filter(c -> c.text().length() >= 2).mapToDouble(c -> (c.right() - c.x()) / c.text().length()).sorted().toArray();
-            if (widths.length > 0) unit = Math.max(1, widths[widths.length / 2]);
-        }
+        double unit = unit(lines, positioned);
         // 2. rows are often apart (tall bordered rows on a page, blank lines in OCR text): blocks whose columns line
-        //    up are one table; so is a block of wrapped one-cell lines between two such blocks
+        //    up are one table, unless the next one has a header of its own; so is a block of wrapped one-cell lines
+        //    between two such blocks
         List<List<Line>> merged = new ArrayList<>();
         for (int i = 0; i < blocks.size(); i++) {
             List<Line> b = blocks.get(i);
             boolean oneCells = b.stream().allMatch(l -> l.cells().size() < 2);
-            if (!merged.isEmpty() && !oneCells && aligned(merged.getLast(), b, unit)) {
+            if (!merged.isEmpty() && !oneCells && aligned(merged.getLast(), b, unit) && !startsATable(merged.getLast(), b)) {
                 merged.getLast().addAll(b);
             } else if (!merged.isEmpty() && oneCells && i + 1 < blocks.size() && aligned(merged.getLast(), blocks.get(i + 1), unit)) {
                 merged.getLast().addAll(b);
@@ -350,6 +369,23 @@ public final class TableDetector {
     private static void close(List<Line> block, List<List<Line>> blocks) {
         if (!block.isEmpty()) blocks.add(new ArrayList<>(block));
         block.clear();
+    }
+
+    /**
+     * Whether {@code next} is a table of its own although its columns line up: it starts with a row of plain words that
+     * fills every column, over at least two more rows of which the first is data, and {@code previous} is complete
+     * without it. A block of one or two lines never is: rows that stand far apart come as such blocks.
+     */
+    private static boolean startsATable(List<Line> previous, List<Line> next) {
+        List<Line> before = previous.stream().filter(l -> l.cells().size() >= 2).toList();
+        List<Line> rows = next.stream().filter(l -> l.cells().size() >= 2).toList();
+        if (before.size() < 3 || rows.size() < 3) return false;
+        return rows.getFirst().cells().size() >= spans(rows).size() && isHeaderRow(texts(rows.getFirst()))
+                && !isHeaderRow(texts(rows.get(1))) && before.stream().anyMatch(l -> !isHeaderRow(texts(l)));
+    }
+
+    private static String[] texts(Line line) {
+        return line.cells().stream().map(Cell::text).toArray(String[]::new);
     }
 
     /** Whether most columns of {@code next} sit under columns of {@code previous}, and the other way round. */
@@ -713,21 +749,31 @@ public final class TableDetector {
     /** What a column's cells mostly are. */
     private record Profile(ValueObject.@Nullable Type type, boolean numeric) {}
 
+    /** What most of these cells are, if they agree. */
+    static Optional<ValueObject.Type> type(List<String> cells) {
+        return Optional.ofNullable(profile(cells).type());
+    }
+
+    /** Whether most of these cells are numbers. */
+    static boolean isNumeric(List<String> cells) {
+        return profile(cells).numeric();
+    }
+
     private static Profile[] profiles(List<String[]> body, int width) {
         Profile[] out = new Profile[width];
         for (int c = 0; c < width; c++) {
             int col = c;
-            List<String> cells = body.stream().map(r -> r[col]).filter(s -> !s.isEmpty()).toList();
-            if (cells.isEmpty()) {
-                out[c] = new Profile(null, false);
-                continue;
-            }
-            Map<ValueObject.Type, Long> types = new LinkedHashMap<>();
-            for (String s : cells) ValueObject.identify(s).ifPresent(t -> types.merge(t, 1L, Long::sum));
-            long numbers = cells.stream().filter(TableDetector::isNumber).count();
-            out[c] = new Profile(majority(types, cells.size()).orElse(null), numbers >= cells.size() * MAJORITY);
+            out[c] = profile(body.stream().map(r -> r[col]).filter(s -> !s.isEmpty()).toList());
         }
         return out;
+    }
+
+    private static Profile profile(List<String> cells) {
+        if (cells.isEmpty()) return new Profile(null, false);
+        Map<ValueObject.Type, Long> types = new LinkedHashMap<>();
+        for (String s : cells) ValueObject.identify(s).ifPresent(t -> types.merge(t, 1L, Long::sum));
+        long numbers = cells.stream().filter(TableDetector::isNumber).count();
+        return new Profile(majority(types, cells.size()).orElse(null), numbers >= cells.size() * MAJORITY);
     }
 
     private static Optional<ValueObject.Type> majority(Map<ValueObject.Type, Long> votes, int total) {

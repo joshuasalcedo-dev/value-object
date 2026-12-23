@@ -21,10 +21,13 @@ import io.joshuasalcedo.valueobject.financial.Receipt;
 import io.joshuasalcedo.valueobject.format.Csv;
 import io.joshuasalcedo.valueobject.format.Json;
 import io.joshuasalcedo.valueobject.table.Table;
+import javafx.animation.Animation;
 import javafx.animation.PauseTransition;
 import javafx.application.Application;
 import javafx.application.Platform;
-import javafx.concurrent.Task;
+import javafx.collections.FXCollections;
+import javafx.collections.ListChangeListener;
+import javafx.collections.ObservableList;
 import javafx.embed.swing.SwingFXUtils;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -60,15 +63,24 @@ import org.kordamp.ikonli.javafx.FontIcon;
 import javax.imageio.ImageIO;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Value Object Studio: open a folder of bills, invoices and receipts (images or text) and see what the library reads
@@ -88,16 +100,20 @@ public class DemoApp extends Application {
         THEMES.put("Dracula", Dracula::new);
     }
 
-    private final List<Path> folders = new ArrayList<>();
-    private List<Scan.FileResult> results = List.of();
+    private final List<Path> opened = new ArrayList<>();
+    private final List<Scan.FileResult> results = new ArrayList<>();
+    private final List<Scan.Value> values = new ArrayList<>();
+    private final ObservableList<Scan.TableRef> found = FXCollections.observableArrayList();
+    private final ObservableList<Scan.FileResult> filesRead = FXCollections.observableArrayList();
     private Path screenshots;
     private String theme = "Primer Light";
 
     private Stage stage;
-    private final Label path = new Label("No folder open");
-    private final Label status = new Label("Open a folder of bills, invoices and receipts, or drop one here.");
+    private final Label path = new Label("Nothing open");
+    private final Label status = new Label("Open a folder, add files, or drop them here.");
     private final ProgressBar progress = new ProgressBar(0);
     private final ToggleSwitch deep = new ToggleSwitch("Subfolders");
+    private final Button stop = new Button("Stop", new FontIcon(Feather.SQUARE));
     private final MenuButton export = new MenuButton("Export");
     private final VBox tiles = new VBox();
     private final TabPane tabs = new TabPane();
@@ -125,8 +141,9 @@ public class DemoApp extends Application {
             e.consume();
         });
         root.setOnDragDropped(e -> {
-            List<Path> dropped = e.getDragboard().getFiles().stream().map(File::toPath).filter(Files::isDirectory).toList();
-            if (!dropped.isEmpty()) open(dropped);
+            List<Path> dropped = e.getDragboard().getFiles().stream().map(File::toPath)
+                    .filter(p -> Files.isDirectory(p) || Scan.readable(p)).toList();
+            if (!dropped.isEmpty()) add(dropped);
             e.setDropCompleted(!dropped.isEmpty());
             e.consume();
         });
@@ -136,16 +153,16 @@ public class DemoApp extends Application {
         stage.setTitle("Value Object Studio");
         stage.setScene(scene);
         stage.show();
-        if (!folders.isEmpty()) open(List.copyOf(folders));
+        if (!opened.isEmpty()) open(List.copyOf(opened));
     }
 
     private void readArgs(List<String> args) {
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
-            if (a.equals("--folder") && i + 1 < args.size()) folders.add(Path.of(args.get(++i)));
+            if (a.equals("--folder") && i + 1 < args.size()) opened.add(Path.of(args.get(++i)));
             else if (a.equals("--screenshots") && i + 1 < args.size()) screenshots = Path.of(args.get(++i));
             else if (a.equals("--theme") && i + 1 < args.size()) theme = args.get(++i);
-            else if (!a.startsWith("--")) folders.add(Path.of(a));
+            else if (!a.startsWith("--")) opened.add(Path.of(a));
         }
         if (!THEMES.containsKey(theme)) theme = "Primer Light";
     }
@@ -167,10 +184,23 @@ public class DemoApp extends Application {
             File dir = chooser.showDialog(stage);
             if (dir != null) open(List.of(dir.toPath()));
         });
+        Button add = new Button("Add files", new FontIcon(Feather.PLUS));
+        add.getStyleClass().add(Styles.BUTTON_OUTLINED);
+        add.setOnAction(e -> {
+            FileChooser chooser = new FileChooser();
+            chooser.setTitle("Files to read");
+            chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("PDFs, images and text",
+                    Stream.of(Scan.PDFS, Scan.IMAGES, Scan.TEXTS).flatMap(Set::stream).sorted().map(x -> "*." + x).toList()));
+            List<File> files = chooser.showOpenMultipleDialog(stage);
+            if (files != null) add(files.stream().map(File::toPath).toList());
+        });
+        stop.setDisable(true);
+        stop.setOnAction(e -> stopReading());
+        for (Button b : List.of(open, add, stop)) b.setMinWidth(Button.USE_PREF_SIZE);
         Button reload = new Button(null, new FontIcon(Feather.REFRESH_CW));
         reload.getStyleClass().addAll(Styles.BUTTON_ICON, Styles.FLAT);
         reload.setOnAction(e -> {
-            if (!folders.isEmpty()) open(List.copyOf(folders));
+            if (!opened.isEmpty()) open(List.copyOf(opened));
         });
         path.getStyleClass().addAll(Styles.TEXT_MUTED, Styles.TEXT_SMALL);
 
@@ -178,12 +208,10 @@ public class DemoApp extends Application {
         export.getStyleClass().add(Styles.BUTTON_OUTLINED);
         export.setDisable(true);
         export.getItems().addAll(
-                item("Documents (CSV)", "documents.csv", () -> Csv.of(documentRows())),
-                item("Line items (CSV)", "line-items.csv", () -> Csv.of(lineItemRows())),
-                item("Values found (CSV)", "values.csv", () -> Csv.of(foundRows())),
-                item("Everything (JSON)", "documents.json", () -> Json.pretty(results.stream()
-                        .map(r -> Map.of("file", r.name(), "kind", r.kind(), "document", r.document().map(d -> (Object) d).orElse(""),
-                                "tables", r.tables(), "found", r.found())).toList())));
+                item("Documents (CSV)", "documents.csv", out -> out.write(Csv.of(documentRows()))),
+                item("Line items (CSV)", "line-items.csv", out -> out.write(Csv.of(lineItemRows()))),
+                item("Values found (CSV)", "values.csv", out -> out.write(Csv.of(foundRows()))),
+                item("Everything (JSON)", "documents.json", this::writeJson));
 
         ComboBox<String> themes = new ComboBox<>();
         themes.getItems().addAll(THEMES.keySet());
@@ -193,28 +221,50 @@ public class DemoApp extends Application {
             Application.setUserAgentStylesheet(THEMES.get(theme).get().getUserAgentStylesheet());
         });
 
-        HBox bar = new HBox(10, new VBox(0, title, subtitle), new Spacer(16), open, reload, deep, path, new Spacer(), export,
+        HBox bar = new HBox(10, new VBox(0, title, subtitle), new Spacer(16), open, add, stop, reload, deep, path, new Spacer(), export,
                 new FontIcon(Feather.SUN), themes);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(12));
         return bar;
     }
 
-    private MenuItem item(String text, String file, Supplier<String> content) {
+    /** Writes what is saved, a piece at a time. */
+    private interface Content {
+        void to(Writer out) throws IOException;
+    }
+
+    private MenuItem item(String text, String file, Content content) {
         MenuItem m = new MenuItem(text);
-        m.setOnAction(e -> {
-            FileChooser chooser = new FileChooser();
-            chooser.setInitialFileName(file);
-            File target = chooser.showSaveDialog(stage);
-            if (target == null) return;
-            try {
-                Files.writeString(target.toPath(), content.get(), StandardCharsets.UTF_8);
-                status.setText("Saved " + target);
-            } catch (IOException ex) {
-                status.setText("Could not save: " + ex.getMessage());
-            }
-        });
+        m.setOnAction(e -> save(file, content));
         return m;
+    }
+
+    /** Asks where, then writes it there. */
+    private void save(String file, Content content) {
+        FileChooser chooser = new FileChooser();
+        chooser.setInitialFileName(file);
+        File target = chooser.showSaveDialog(stage);
+        if (target == null) return;
+        try (Writer out = Files.newBufferedWriter(target.toPath(), StandardCharsets.UTF_8)) {
+            content.to(out);
+            say("Saved " + target);
+        } catch (IOException | UncheckedIOException ex) {
+            say("Could not save: " + ex.getMessage());
+        }
+    }
+
+    /** One file after the other, so their tables are never all in memory. */
+    private void writeJson(Writer out) throws IOException {
+        out.write("[");
+        String comma = "\n";
+        for (Scan.FileResult r : results) {
+            out.write(comma);
+            out.write(Json.pretty(Map.of("file", r.name(), "kind", r.kind(), "document", r.document().map(d -> (Object) d).orElse(""),
+                    "tables", r.tables().stream().map(Scan.TableRef::load).toList(),
+                    "found", r.values().stream().map(Scan.Value::found).toList())));
+            comma = ",\n";
+        }
+        out.write("\n]\n");
     }
 
     private Node statusBar() {
@@ -229,7 +279,7 @@ public class DemoApp extends Application {
 
     private void showEmpty() {
         Message hint = new Message("Nothing open yet",
-                "Open a folder (or drop one on the window). PDFs are read from their text (scanned pages with OCR), "
+                "Open a folder or add files (or drop them on the window). PDFs are read from their text (scanned pages with OCR), "
                         + "images (png, jpg, tiff) with OCR in the JVM, and .txt and .tsv files as they are. Each file becomes a row: a bill, invoice or receipt with its parties, "
                         + "totals and line items, its tables, and every value object in it.",
                 new FontIcon(Feather.INFO));
@@ -243,71 +293,192 @@ public class DemoApp extends Application {
 
     // ── reading ───────────────────────────────────────────────────────────
 
-    private void open(List<Path> chosen) {
-        folders.clear();
-        folders.addAll(chosen);
-        path.setText(String.join(", ", chosen.stream().map(Path::toString).toList()));
-        boolean subfolders = deep.isSelected();
-        Task<List<Scan.FileResult>> task = new Task<>() {
-            @Override
-            protected List<Scan.FileResult> call() throws Exception {
-                return Scan.folders(chosen, subfolders, (done, total) -> {
-                    updateProgress(done, total);
-                    updateMessage("Read " + done + " of " + total + " files…");
-                });
-            }
-        };
-        progress.progressProperty().bind(task.progressProperty());
-        status.textProperty().bind(task.messageProperty());
-        progress.setVisible(true);
-        task.setOnSucceeded(e -> {
-            unbind();
-            results = task.getValue();
-            long docs = results.stream().filter(r -> r.document().isPresent()).count();
-            status.setText("Read " + results.size() + " files: " + docs + " bills, invoices and receipts.");
-            show();
-            if (screenshots != null) takeScreenshots();
-        });
-        task.setOnFailed(e -> {
-            unbind();
-            status.setText("Could not read the folder: " + task.getException().getMessage());
-            if (screenshots != null) Platform.exit();
-        });
-        Thread t = new Thread(task, "scan");
-        t.setDaemon(true);
-        t.start();
+    /** One request to read files; what it finds is ignored once another folder was opened. */
+    private static final class Job {
+        volatile boolean stopped;
     }
 
-    private void unbind() {
-        progress.progressProperty().unbind();
-        status.textProperty().unbind();
+    private final ExecutorService reader = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "scan");
+        t.setDaemon(true);
+        return t;
+    });
+    private final List<Job> jobs = new ArrayList<>();
+    private final Set<Path> known = new HashSet<>();
+    private final PauseTransition refresh = new PauseTransition(Duration.millis(700));
+    private Scan scan;
+    private int total;
+    private long rowsFound;
+
+    /** Reads these instead of what is open. */
+    private void open(List<Path> chosen) {
+        stopReading();
+        jobs.clear();
+        opened.clear();
+        known.clear();
+        results.clear();
+        values.clear();
+        found.clear();
+        filesRead.clear();
+        total = 0;
+        rowsFound = 0;
+        shown = null;
+        tabs.getTabs().clear();
+        add(chosen);
+    }
+
+    /** Reads these too, after what is being read. */
+    private void add(List<Path> chosen) {
+        List<Path> files;
+        try {
+            if (scan == null) scan = new Scan();
+            files = Scan.list(chosen, deep.isSelected()).stream().filter(f -> known.add(f.toAbsolutePath().normalize())).toList();
+        } catch (IOException | UncheckedIOException e) {
+            say("Could not read that: " + e.getMessage());
+            if (screenshots != null) Platform.exit();
+            return;
+        }
+        for (Path p : chosen) if (!opened.contains(p)) opened.add(p);
+        path.setText(opened.size() <= 2 ? opened.stream().map(Path::toString).collect(Collectors.joining(", "))
+                : opened.size() + " folders and files");
+        if (files.isEmpty()) {
+            say("No new PDF, image or text files there.");
+            if (tabs.getTabs().isEmpty()) showEmpty();
+            return;
+        }
+        total += files.size();
+        if (results.isEmpty() && jobs.isEmpty()) showSheets();
+        Job job = new Job();
+        jobs.add(job);
+        stop.setDisable(false);
+        progress.setVisible(true);
+        say("Reading " + files.getFirst().getFileName() + "…");
+        reader.execute(() -> {
+            for (Path f : files) {
+                if (job.stopped) break;
+                scan.read(f, new Scan.Listener() {
+                    @Override
+                    public void page(Path file, int page, int pages, List<Scan.TableRef> tables, List<Scan.Value> pageValues) {
+                        Platform.runLater(() -> {
+                            if (jobs.contains(job)) pageRead(file, page, pages, tables, pageValues);
+                        });
+                    }
+
+                    @Override
+                    public void file(Scan.FileResult result) {
+                        Platform.runLater(() -> {
+                            if (jobs.contains(job)) fileRead(result);
+                        });
+                    }
+                }, () -> job.stopped);
+            }
+            Platform.runLater(() -> {
+                if (jobs.remove(job) && jobs.isEmpty()) allRead();
+            });
+        });
+    }
+
+    /** Leaves the rest unread; what was found stays. */
+    private void stopReading() {
+        jobs.forEach(j -> j.stopped = true);
+        stop.setDisable(true);
+    }
+
+    private void pageRead(Path file, int page, int pages, List<Scan.TableRef> tables, List<Scan.Value> pageValues) {
+        for (Scan.TableRef t : tables) {
+            int at = found.size() - 1;
+            while (at >= 0 && found.get(at).file().equals(t.file()) && found.get(at).number() != t.number()) at--;
+            if (at >= 0 && found.get(at).file().equals(t.file())) {
+                rowsFound += t.height() - found.get(at).height();
+                found.set(at, t);
+            } else {
+                rowsFound += t.height();
+                found.add(t);
+            }
+        }
+        values.addAll(pageValues);
+        progress.setProgress((results.size() + (double) page / pages) / total);
+        say("Reading " + file.getFileName() + ", page " + page + " of " + pages + " · file " + (results.size() + 1) + " of " + total
+                + " · so far " + counts());
+        refreshSoon();
+    }
+
+    private void fileRead(Scan.FileResult result) {
+        results.add(result);
+        filesRead.add(result);
+        export.setDisable(false);
+        refreshSoon();
+    }
+
+    private void allRead() {
         progress.setVisible(false);
+        stop.setDisable(true);
+        refresh.stop();
+        refreshNow();
+        long docs = results.stream().filter(r -> r.document().isPresent()).count();
+        say((results.size() < total ? "Stopped. Read " + results.size() + " of " + total : "Read " + total) + " files: "
+                + docs + " bills, invoices and receipts, " + counts() + ".");
+        // what was left unread can be added again
+        total = results.size();
+        known.retainAll(results.stream().map(r -> r.file().toAbsolutePath().normalize()).collect(Collectors.toSet()));
+        if (screenshots != null) takeScreenshots();
+    }
+
+    private String counts() {
+        return found.size() + " tables (" + rowsFound + " rows), " + values.size() + " values";
+    }
+
+    private void say(String text) {
+        status.setText(text);
     }
 
     // ── what was read ─────────────────────────────────────────────────────
 
-    private void show() {
-        export.setDisable(results.isEmpty());
-        tiles.getChildren().setAll(Analysis.tiles(results));
-        ScrollPane charts = new ScrollPane(Analysis.charts(results, screenshots == null));
+    private Sheets.Live documentSheet;
+    private Sheets.Live lineItemSheet;
+    private Sheets.Live foundSheet;
+    private ScrollPane charts;
+    private int charted;
+
+    private void showSheets() {
+        documentSheet = new Sheets.Live(
+                List.of("File", "Kind", "Number", "Date", "Due / paid", "Issuer", "Customer", "Currency", "Subtotal",
+                        "Tax", "Total", "Lines", "Terms / method"),
+                List.of(210, 80, 130, 100, 100, 200, 200, 80, 100, 90, 110, 60, 160));
+        lineItemSheet = new Sheets.Live(
+                List.of("File", "Issuer", "Description", "Quantity", "Unit (Rec 20)", "Unit price", "Amount", "Currency"),
+                List.of(210, 190, 340, 90, 110, 110, 110, 80));
+        foundSheet = new Sheets.Live(
+                List.of("File", "Page", "Line", "Type", "Value", "As printed", "Shape (regex)"),
+                List.of(210, 60, 60, 140, 240, 240, 420));
+        charts = new ScrollPane();
         charts.setFitToWidth(true);
+        charted = -1;
         tabs.getTabs().setAll(
-                tab("Documents", Feather.FILE_TEXT, Sheets.of(
-                        List.of("File", "Kind", "Number", "Date", "Due / paid", "Issuer", "Customer", "Currency", "Subtotal",
-                                "Tax", "Total", "Lines", "Terms / method"),
-                        List.of(210, 80, 130, 100, 100, 200, 200, 80, 100, 90, 110, 60, 160),
-                        documentRows())),
-                tab("Line items", Feather.LIST, Sheets.of(
-                        List.of("File", "Issuer", "Description", "Quantity", "Unit (Rec 20)", "Unit price", "Amount", "Currency"),
-                        List.of(210, 190, 340, 90, 110, 110, 110, 80),
-                        lineItemRows())),
+                tab("Documents", Feather.FILE_TEXT, documentSheet),
+                tab("Line items", Feather.LIST, lineItemSheet),
                 tab("Tables", Feather.GRID, tables()),
-                tab("Values found", Feather.SEARCH, Sheets.of(
-                        List.of("File", "Line", "Type", "Value", "As printed", "Shape (regex)"),
-                        List.of(210, 60, 140, 240, 240, 420),
-                        foundRows())),
+                tab("Values found", Feather.SEARCH, foundSheet),
                 tab("Files", Feather.FOLDER, files()),
                 tab("Analysis", Feather.BAR_CHART_2, charts));
+        refresh.setOnFinished(e -> refreshNow());
+        refreshNow();
+    }
+
+    /** Pages can come many a second; the sheets follow a little later, together. */
+    private void refreshSoon() {
+        if (refresh.getStatus() != Animation.Status.RUNNING) refresh.playFromStart();
+    }
+
+    private void refreshNow() {
+        tiles.getChildren().setAll(Analysis.tiles(results, values.size()));
+        documentSheet.show(documentRows());
+        lineItemSheet.show(lineItemRows());
+        foundSheet.show(foundRows());
+        if (charted != results.size()) {
+            charted = results.size();
+            charts.setContent(Analysis.charts(results, false));
+        }
     }
 
     private static Tab tab(String name, Feather icon, Node content) {
@@ -351,46 +522,73 @@ public class DemoApp extends Application {
 
     private List<List<?>> foundRows() {
         List<List<?>> rows = new ArrayList<>();
-        for (Scan.FileResult r : results) {
-            for (Found f : r.found()) {
-                rows.add(List.of(r.name(), f.line(r.text()) + 1, f.type().name(), String.valueOf(f.value()), f.text(), f.shape()));
-            }
+        for (Scan.Value v : values) {
+            Found f = v.found();
+            rows.add(List.of(v.file().getFileName().toString(), v.page(), v.line(), f.type().name(), String.valueOf(f.value()), f.text(), f.shape()));
         }
         return rows;
     }
 
-    /** Every table found, listed on the left; the chosen one as a sheet on the right. */
+    /** Every table found, listed on the left as it is found; the chosen one as a sheet on the right, to save as CSV. */
     private Node tables() {
-        record Entry(Scan.FileResult file, int index, Table table) {
-            @Override
-            public String toString() {
-                return file.name() + " · table " + (index + 1) + " (" + table.height() + " × " + table.width() + ")";
-            }
-        }
-        ListView<Entry> list = new ListView<>();
-        for (Scan.FileResult r : results) for (int i = 0; i < r.tables().size(); i++) list.getItems().add(new Entry(r, i, r.tables().get(i)));
+        ListView<Scan.TableRef> list = new ListView<>(found);
+        list.setPlaceholder(new Label("No tables found yet"));
         StackPane right = new StackPane(new Label("Choose a table"));
-        list.getSelectionModel().selectedItemProperty().addListener((o, a, e) -> {
-            if (e == null) return;
-            List<String> headers = e.table().columns().stream().map(Table.Column::name).toList();
-            List<List<?>> rows = new ArrayList<>(e.table().rows());
-            right.getChildren().setAll(Sheets.of(headers, headers.stream().map(h -> Math.max(110, h.length() * 8)).toList(), rows));
+        list.getSelectionModel().selectedItemProperty().addListener((o, a, ref) -> {
+            if (ref == null) return;
+            Table table = ref.load();
+            if (shown != null && shown.file().equals(ref.file()) && shown.number() == ref.number()) {
+                shown = ref;                                 // the same table, longer: stay where the user is in it
+                shownPages.setText(ref.pages() + " · " + ref.about());
+                shownRows.show(new ArrayList<>(table.rows()));
+                return;
+            }
+            shown = ref;
+            List<String> headers = table.columns().stream().map(Table.Column::name).toList();
+            Label about = new Label(ref.pages() + " · " + ref.about());
+            shownPages = about;
+            about.getStyleClass().addAll(Styles.TEXT_MUTED, Styles.TEXT_SMALL);
+            Button csv = new Button("Save as CSV", new FontIcon(Feather.DOWNLOAD));
+            csv.setMinWidth(Button.USE_PREF_SIZE);
+            csv.setOnAction(x -> save(Scan.stem(ref.file()) + "-table-" + ref.number() + ".csv", out -> out.write(Csv.of(shown.load()))));
+            HBox bar = new HBox(10, about, new Spacer(), csv);
+            bar.setAlignment(Pos.CENTER_LEFT);
+            bar.setPadding(new Insets(8, 12, 8, 12));
+            shownRows = new Sheets.Live(headers, widths(table));
+            shownRows.show(new ArrayList<>(table.rows()));
+            BorderPane sheet = new BorderPane(shownRows);
+            sheet.setTop(bar);
+            right.getChildren().setAll(sheet);
         });
-        // open on the biggest table found
-        list.getItems().stream().max(java.util.Comparator.comparingInt(e -> e.table().height() * e.table().width()))
-                .ifPresent(e -> {
-                    list.getSelectionModel().select(e);
-                    list.scrollTo(e);
-                });
+        // open on the first table; when all is read, screenshots show the biggest
+        found.addListener((ListChangeListener<Scan.TableRef>) c -> {
+            if (!found.isEmpty() && list.getSelectionModel().isEmpty()) Platform.runLater(() -> list.getSelectionModel().select(0));
+        });
+        showBiggest = () -> found.stream().max(Comparator.comparingInt(t -> t.height() * t.width())).ifPresent(t -> {
+            list.getSelectionModel().select(t);
+            list.scrollTo(t);
+        });
         SplitPane split = new SplitPane(list, right);
         split.setDividerPositions(0.27);
         return split;
     }
 
+    private Runnable showBiggest;
+    private Scan.TableRef shown;
+    private Label shownPages;
+    private Sheets.Live shownRows;
+
+    /** Each column as wide as what it holds, within reason. */
+    private static List<Integer> widths(Table table) {
+        return table.columns().stream().map(c -> {
+            int longest = table.rows().stream().limit(200).mapToInt(r -> r.get(c.index()).length()).max().orElse(0);
+            return Math.clamp(Math.max(longest, c.name().length()) * 8 + 16, 90, 420);
+        }).toList();
+    }
+
     /** Every file: what it was read as, and its text and image side by side. */
     private Node files() {
-        ListView<Scan.FileResult> list = new ListView<>();
-        list.getItems().setAll(results);
+        ListView<Scan.FileResult> list = new ListView<>(filesRead);
         list.setCellFactory(v -> new ListCell<>() {
             @Override
             protected void updateItem(Scan.FileResult r, boolean empty) {
@@ -421,7 +619,9 @@ public class DemoApp extends Application {
             Optional<Path> picture = picture(r.file());
             image.setImage(picture.map(p -> new Image(p.toUri().toString())).orElse(null));
         });
-        if (!list.getItems().isEmpty()) list.getSelectionModel().select(0);
+        filesRead.addListener((ListChangeListener<Scan.FileResult>) c -> {
+            if (!filesRead.isEmpty() && list.getSelectionModel().isEmpty()) Platform.runLater(() -> list.getSelectionModel().select(0));
+        });
         SplitPane split = new SplitPane(list, text, imagePane);
         split.setDividerPositions(0.3, 0.68);
         return split;
@@ -441,6 +641,7 @@ public class DemoApp extends Application {
 
     /** Saves the window with each tab showing, then quits: for the README. */
     private void takeScreenshots() {
+        showBiggest.run();
         List<Tab> all = List.copyOf(tabs.getTabs());
         shoot(all, 0);
     }

@@ -173,7 +173,7 @@ folder (PDFs, images through OCR, `.txt`/`.tsv` as they are) and shows what the 
 | ![Line items](image/demo-line-items.png) | ![Analysis](image/demo-analysis.png) |
 | **Line items**, with quantities in their Rec 20 units | **Analysis**: by kind, by issuer and by month, never mixing currencies |
 | ![Values found](image/demo-values-found.png) | ![Tables](image/demo-tables.png) |
-| **Values found**, each with the regex that matched it | **Tables** found in each file |
+| **Values found**, each with the regex that matched it | **Tables** found in each file, to save as CSV |
 
 ```sh
 mvn install                        # the library, into ~/.m2

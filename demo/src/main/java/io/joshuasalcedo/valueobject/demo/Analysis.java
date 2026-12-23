@@ -38,10 +38,9 @@ final class Analysis {
     private Analysis() {}
 
     /** The row of summary tiles: files, documents, lines, values found, and totals by currency. */
-    static HBox tiles(List<Scan.FileResult> results) {
+    static HBox tiles(List<Scan.FileResult> results, int values) {
         long docs = results.stream().filter(r -> r.document().isPresent()).count();
         long lines = results.stream().mapToLong(r -> r.document().map(d -> d.lineItems().size()).orElse(0)).sum();
-        long values = results.stream().mapToLong(r -> r.found().size()).sum();
         long errors = results.stream().filter(r -> !r.error().isEmpty()).count();
         String byKind = results.stream().filter(r -> r.document().isPresent())
                 .collect(Collectors.groupingBy(Scan.FileResult::kind, TreeMap::new, Collectors.counting()))
@@ -172,7 +171,7 @@ final class Analysis {
     }
 
     private static BarChart<String, Number> byType(List<Scan.FileResult> results, boolean animated) {
-        Map<String, Long> counts = results.stream().flatMap(r -> r.found().stream())
+        Map<String, Long> counts = results.stream().flatMap(r -> r.values().stream().map(Scan.Value::found))
                 .collect(Collectors.groupingBy(f -> label(f), Collectors.counting()));
         Map<String, BigDecimal> top = new LinkedHashMap<>();
         counts.entrySet().stream().sorted(Map.Entry.<String, Long>comparingByValue().reversed()).limit(12)

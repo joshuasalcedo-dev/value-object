@@ -129,6 +129,50 @@ class TableDetectorTest {
     }
 
     @Test
+    void aNewHeaderStartsATableAlthoughItsColumnsLineUp() {
+        String text = """
+                Item        Price
+                Bolt        1.50 USD
+                Washer      0.20 USD
+                Bracket     12.00 USD
+
+                Name        Email
+                Jane Doe    jane@example.com
+                John Roe    john@example.com
+                """;
+        List<Table> tables = ValueObject.tables(text);
+        assertEquals(2, tables.size(), tables::toString);
+        assertEquals(3, tables.getFirst().height());
+        assertEquals(List.of("Name", "Email"), tables.getLast().columns().stream().map(Table.Column::name).toList());
+        assertEquals(Optional.of(Type.EMAIL), tables.getLast().column("Email").orElseThrow().type());
+
+        // the same with a title between them, and with the same header twice
+        assertEquals(2, ValueObject.tables(text.replace("\n\nName", "\n\nContacts\n\nName")).size());
+        String half = text.substring(0, text.indexOf("\n\n"));
+        assertEquals(2, ValueObject.tables(half + "\n\n" + half).size());
+    }
+
+    @Test
+    void rowsAfterAGapStayInTheirTableWithoutANewHeader() {
+        String text = """
+                Item        Qty    Price
+                Bolt        10     1.50
+                Washer      25     0.20
+
+                Bracket     4      12.00
+                Hinge       2      3.10
+                Screw       90     0.05
+
+                Freight     n/a    waived
+
+                Handle      1      8.00
+                """;
+        List<Table> tables = ValueObject.tables(text);
+        assertEquals(1, tables.size(), tables::toString);
+        assertEquals("Handle", tables.getFirst().cell(tables.getFirst().height() - 1, 0));
+    }
+
+    @Test
     void readsTesseractTsvWithWordBoxes() {
         // a page as Tesseract TSV: header row and two rows, columns at x = 100, 400, 700 (pixels)
         String[][] page = {

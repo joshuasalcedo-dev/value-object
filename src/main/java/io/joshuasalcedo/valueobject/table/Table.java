@@ -97,6 +97,37 @@ public record Table(int page, int firstLine, int lastLine, boolean hasHeader, Li
     }
 
     /**
+     * Puts a table that goes on after a page break back together: both have a header, and the same column names. When the
+     * break cut a row in two (its last row and the next one's first have no column in common), those become one row.
+     *
+     * @param next the first table of the next page
+     * @return both as one table on this table's page, or empty when {@code next} is another table
+     */
+    public Optional<Table> continuedBy(Table next) {
+        if (!hasHeader || !next.hasHeader || width() != next.width()) return Optional.empty();
+        for (int c = 0; c < width(); c++) {
+            if (!columns.get(c).name().equalsIgnoreCase(next.columns.get(c).name())) return Optional.empty();
+        }
+        List<List<String>> all = new java.util.ArrayList<>(rows);
+        List<List<String>> more = next.rows;
+        if (!all.isEmpty() && !more.isEmpty() && more.getFirst().getFirst().isEmpty()) {
+            List<String> above = all.getLast();
+            List<String> below = more.getFirst();
+            List<String> whole = new java.util.ArrayList<>();
+            for (int c = 0; c < width(); c++) {
+                if (!above.get(c).isEmpty() && !below.get(c).isEmpty()) break;
+                whole.add(above.get(c) + below.get(c));
+            }
+            if (whole.size() == width()) {
+                all.set(all.size() - 1, whole);
+                more = more.subList(1, more.size());
+            }
+        }
+        all.addAll(more);
+        return Optional.of(new Table(page, firstLine, lastLine, true, columns, all, text.isEmpty() ? next.text : text + "\n" + next.text));
+    }
+
+    /**
      * {@return its first table}
      *
      * @param text text that holds a table (Tesseract TSV, positioned words, or plain text)
