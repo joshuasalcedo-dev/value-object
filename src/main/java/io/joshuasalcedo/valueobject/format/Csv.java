@@ -1,18 +1,29 @@
 package io.joshuasalcedo.valueobject.format;
 
 import io.joshuasalcedo.valueobject.core.ValueObject;
+import io.joshuasalcedo.valueobject.financial.BillingDocument;
 import io.joshuasalcedo.valueobject.financial.Currency;
+import io.joshuasalcedo.valueobject.financial.Invoice;
+import io.joshuasalcedo.valueobject.financial.LineItem;
 import io.joshuasalcedo.valueobject.financial.Money;
+import io.joshuasalcedo.valueobject.financial.Receipt;
+import io.joshuasalcedo.valueobject.financial.ReconciledDocument;
+import io.joshuasalcedo.valueobject.financial.Reconciliation;
+import io.joshuasalcedo.valueobject.financial.SalesReport;
 import io.joshuasalcedo.valueobject.table.Table;
 import org.jspecify.annotations.Nullable;
 
+import java.io.IOException;
 import java.lang.reflect.RecordComponent;
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -106,6 +117,145 @@ public final class Csv {
             return cell(part(r, r.getClass().getRecordComponents()[0]));
         }
         return value.toString();
+    }
+
+    // ── reconciled batches ────────────────────────────────────────────────
+
+    /**
+     * Writes a batch as one line per document: what it is, its amounts, and whether they add up.
+     *
+     * @param batch the documents
+     * @return the CSV, with a header
+     */
+    public static String summary(List<ReconciledDocument> batch) {
+        return summary(batch, ReconciledDocument.duplicates(batch), false);
+    }
+
+    /**
+     * Writes the documents of a batch that a person should look at, as {@link #summary} does, with the reason: they do
+     * not add up, could not be checked or read, or cover what another one covers.
+     *
+     * @param batch the documents
+     * @return the CSV, with a header
+     */
+    public static String needsReview(List<ReconciledDocument> batch) {
+        return summary(batch, ReconciledDocument.duplicates(batch), true);
+    }
+
+    /**
+     * Writes every row of a batch: a report's transactions, and the line items of the others.
+     *
+     * @param batch the documents
+     * @return the CSV, with a header
+     */
+    public static String rows(List<ReconciledDocument> batch) {
+        StringBuilder out = new StringBuilder();
+        row(List.of("source", "period_start", "page", "row", "description", "quantity", "unit_price", "gross", "fee", "net",
+                "currency", "check"), out);
+        for (ReconciledDocument d : batch) {
+            String day = d.period().map(p -> p.startDate().toString()).orElse("");
+            for (Reconciliation.Row r : d.reconciliation().rows()) {
+                List<String> words = r.cells().stream().filter(s -> !s.isBlank() && !AMOUNT.matcher(s.strip()).matches()).toList();
+                boolean right = r.derived() || r.gross().orElseThrow().subtract(r.fee().orElseThrow()).equals(r.net().orElseThrow());
+                row(List.of(text(d.source()), day, String.valueOf(r.page()), String.valueOf(r.number()), text(String.join(" | ", words)),
+                        "", "", amount(r.gross()), amount(r.fee()), amount(r.net()), code(r.net()),
+                        r.derived() ? "DERIVED" : right ? "OK" : "MISMATCH"), out);
+            }
+            if (!d.reconciliation().rows().isEmpty() || d.document().isEmpty()) continue;
+            int n = 0;
+            for (LineItem i : d.document().get().lineItems()) {
+                String where = "line " + ++n;
+                String check = d.reconciliation().checks().stream().filter(c -> c.where().equals(where)).findFirst()
+                        .map(c -> c.passed() ? "OK" : "MISMATCH").orElse("");
+                row(List.of(text(d.source()), day, "", String.valueOf(n), text(i.description()),
+                        i.quantity().map(q -> q.amount().toPlainString()).orElse(""), amount(i.unitPrice()), "", "",
+                        amount(i.amount()), code(i.amount()), check), out);
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Writes a batch as {@code summary.csv}, {@code rows.csv} and {@code needs_review.csv}, in UTF-8.
+     *
+     * @param batch  the documents
+     * @param folder where to; made when it is not there. Files of those names in it are replaced
+     * @throws io.joshuasalcedo.valueobject.core.ValueObjectException if they cannot be written
+     */
+    public static void export(List<ReconciledDocument> batch, Path folder) {
+        try {
+            Files.createDirectories(folder);
+            Files.writeString(folder.resolve("summary.csv"), summary(batch));
+            Files.writeString(folder.resolve("rows.csv"), rows(batch));
+            Files.writeString(folder.resolve("needs_review.csv"), needsReview(batch));
+        } catch (IOException e) {
+            throw new io.joshuasalcedo.valueobject.core.ValueObjectException("Cannot write the CSV files to " + folder, e);
+        }
+    }
+
+    private static final Pattern AMOUNT = Pattern.compile("[(-]?\\s?[$€£¥₱₹]?\\s?-?\\d[\\d,]*\\.\\d+\\)?");
+
+    private static String summary(List<ReconciledDocument> batch, Map<String, List<String>> duplicates, boolean review) {
+        StringBuilder out = new StringBuilder();
+        List<String> header = new ArrayList<>(List.of("source", "kind", "status", "issuer", "number", "date", "period_start",
+                "period_end", "currency", "subtotal", "tax", "total", "rows", "diff", "duplicate_of"));
+        if (review) header.add("reason");
+        row(header, out);
+        for (ReconciledDocument d : batch) {
+            List<String> others = duplicates.getOrDefault(d.source(), List.of());
+            Reconciliation r = d.reconciliation();
+            if (review && r.verified() && others.isEmpty()) continue;
+            Optional<BillingDocument> doc = d.document();
+            List<String> cells = new ArrayList<>(List.of(text(d.source()), doc.map(Csv::kind).orElse(""), r.status().name(),
+                    text(doc.flatMap(BillingDocument::issuer).map(p -> p.name()).orElse("")),
+                    text(doc.flatMap(BillingDocument::number).orElse("")),
+                    doc.flatMap(BillingDocument::date).map(Object::toString).orElse(""),
+                    d.period().map(p -> p.startDate().toString()).orElse(""), d.period().map(p -> p.endDate().toString()).orElse(""),
+                    doc.flatMap(BillingDocument::currency).map(Currency::code).orElse(""),
+                    amount(doc.flatMap(BillingDocument::subtotal)), amount(doc.flatMap(BillingDocument::tax)),
+                    amount(doc.flatMap(BillingDocument::total)),
+                    String.valueOf(r.rows().isEmpty() ? doc.map(x -> x.lineItems().size()).orElse(0) : r.rows().size()),
+                    amount(r.diff()), text(String.join("; ", others))));
+            if (review) cells.add(text(reason(r, others)));
+            row(cells, out);
+        }
+        return out.toString();
+    }
+
+    private static String reason(Reconciliation r, List<String> others) {
+        List<String> why = new ArrayList<>();
+        switch (r.status()) {
+            case MISMATCH -> r.failed().stream().limit(3).forEach(c -> why.add(c.name() + " (" + c.where() + "): expected "
+                    + c.expected().amount().toPlainString() + ", got " + c.actual().amount().toPlainString()));
+            case PARTIAL -> why.add("nothing printed to check the total against");
+            case UNPARSED -> why.add("no total and no rows read");
+            case VERIFIED -> { }
+        }
+        if (r.failed().size() > 3) why.add((r.failed().size() - 3) + " more checks failed");
+        if (!others.isEmpty()) why.add("covers the same as " + String.join(", ", others));
+        return String.join("; ", why);
+    }
+
+    private static String kind(BillingDocument d) {
+        return switch (d) {
+            case SalesReport r -> "SALES_REPORT";
+            case Invoice i -> "INVOICE";
+            case Receipt r -> "RECEIPT";
+            default -> "BILL";
+        };
+    }
+
+    private static String amount(Optional<Money> m) {
+        return m.map(x -> x.amount().toPlainString()).orElse("");
+    }
+
+    private static String code(Optional<Money> m) {
+        return m.map(x -> x.currency().code()).orElse("");
+    }
+
+    /** Text from a document, which a spreadsheet must not run as a formula. */
+    private static String text(String s) {
+        return !s.isEmpty() && "=+-@\t\r".indexOf(s.charAt(0)) >= 0 ? "'" + s : s;
     }
 
     // ── reading ───────────────────────────────────────────────────────────

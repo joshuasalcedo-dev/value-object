@@ -82,7 +82,7 @@ final class Cards {
 
     private static boolean isLabel(String text) {
         return text.length() >= 2 && text.length() <= 30 && text.chars().noneMatch(Character::isDigit)
-                && Character.isLetter(text.charAt(0)) && ValueObject.identify(text).isEmpty();
+                && Character.isLetter(text.charAt(0)) && TableDetector.identify(text).isEmpty();
     }
 
     /** The cells of the labels, when this line has them; OCR may have misread some, but not most. */
@@ -263,7 +263,7 @@ final class Cards {
             // the page's own header can share the line, further left
             List<Cell> aligned = s < 0 ? List.of() : cells.stream().dropWhile(c -> !near(c.x() - labelsAt, offsets[s])).toList();
             Free f = free(i, aligned, labelsAt);
-            if (f != null && (types.get(s).isEmpty() || types.get(s).equals(ValueObject.identify(f.text())))) {
+            if (f != null && (types.get(s).isEmpty() || types.get(s).equals(TableDetector.identify(f.text())))) {
                 row[1 + labels.size() + s] = f.text();
                 sure |= types.get(s).isPresent();
                 slot--;
@@ -295,7 +295,7 @@ final class Cards {
             String text = free.get(i).text();
             int slot = usual ? i : -1;
             if (slot < 0) {
-                Optional<ValueObject.Type> type = ValueObject.identify(text);
+                Optional<ValueObject.Type> type = TableDetector.identify(text);
                 for (int s = 0; s < types.size() && slot < 0; s++) {
                     if (types.get(s).isPresent() && types.get(s).equals(type) && row[base + s].isEmpty()) slot = s;
                 }

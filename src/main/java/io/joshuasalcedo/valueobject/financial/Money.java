@@ -47,7 +47,8 @@ public record Money(BigDecimal amount, Currency currency) implements ValueObject
     // ==================== Compact Constructor ====================
 
     /**
-     * Creates money, rounding the amount half-even to the currency's decimal places.
+     * Creates money, rounding the amount half-even to the currency's decimal places. An amount in an
+     * {@linkplain FiatCurrency#UNKNOWN unknown currency} keeps the places it has, and at least two.
      *
      * @param amount   the amount
      * @param currency the currency
@@ -56,7 +57,9 @@ public record Money(BigDecimal amount, Currency currency) implements ValueObject
     public Money {
         if (amount == null) throw new ValueObjectException("Money amount cannot be null");
         if (currency == null) throw new ValueObjectException("Money currency cannot be null");
-        amount = amount.setScale(currency.decimalPlaces(), DEFAULT_ROUNDING);
+        // an unknown currency has no places of its own: keep the cents that are there
+        int places = currency == FiatCurrency.UNKNOWN ? Math.max(2, amount.scale()) : currency.decimalPlaces();
+        amount = amount.setScale(places, DEFAULT_ROUNDING);
     }
 
 

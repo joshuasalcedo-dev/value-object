@@ -7,7 +7,7 @@ email address, to the tables in a page of OCR, to a whole bill, invoice or recei
 <dependency>
     <groupId>io.joshuasalcedo</groupId>
     <artifactId>value-object</artifactId>
-    <version>2.0.0</version>
+    <version>2.0.1</version>
 </dependency>
 ```
 
@@ -19,7 +19,7 @@ email address, to the tables in a page of OCR, to a whole bill, invoice or recei
 |---|---|
 | `core` | `ValueObject` (the contract, and one way into every value object), `ValueObjectException`, `Found`, `Count`, `Rule`, `Check` |
 | `contact` | `Email`, `PhoneNumber`, `Link`, `Address`, `FullName` (parses printed names: titles, suffixes, *dela Cruz*), `Party` |
-| `financial` | `Money`, `Currency` (`FiatCurrency` ISO 4217, `CryptoCoin`), `Percentage`, `PaymentTerms` (Net 30, EOM, 2/10 Net 30, MFI, COD), `CardNumber` (Luhn, masked), `MaskedCard`, `Iban` (mod-97), `Bic`, `Bill`, `Invoice`, `Receipt`, `LineItem` |
+| `financial` | `Money`, `Currency` (`FiatCurrency` ISO 4217, `CryptoCoin`), `Percentage`, `PaymentTerms` (Net 30, EOM, 2/10 Net 30, MFI, COD), `CardNumber` (Luhn, masked), `MaskedCard`, `Iban` (mod-97), `Bic`, `Bill`, `Invoice`, `Receipt`, `SalesReport`, `LineItem`; `Reconciliation` (does it add up?) |
 | `measurement` | `UnitOfMeasure` (UN/ECE Rec 20 codes), `Quantity`, `Weight`, `Distance`, `FileSize` |
 | `temporal` | `CalendarDate` (every printed form), `DateRange`, `Timestamp`, `DateTimeWithZone`, `Time`, `TimeZone`, `DurationNano`, `RecurrenceInterval` |
 | `geo` | `Country` (all 249 ISO 3166-1), `Continent`, `Language` (ISO 639-1), `Demonym`, `PostalCode`, `Coordinates` |
@@ -80,7 +80,7 @@ Table t = tables.getFirst();
 t.columns();                // [Item, Qty (numeric), Unit Price (MONEY), Contact (EMAIL)]
 t.value(1, "Unit Price");   // Optional[Money]
 
-BillingDocument doc = BillingDocument.parse(text);   // a Receipt, an Invoice or a Bill
+BillingDocument doc = BillingDocument.parse(text);   // a Receipt, an Invoice, a Bill or a SalesReport
 doc.issuer();               // Party: name, Address, email, phone, tax id; person() reads it as a FullName
 doc.lineItems();            // description, Quantity (with its UOM), unit price, amount
 doc.total();                // Money; with no currency printed, the currency of the country it is from
@@ -106,6 +106,36 @@ there to read again, by hand, with your own rules, or with an LLM:
 
 Labels are read in English and Filipino (*Resibo Blg.*, *Petsa*, *Kabuuan*, *Ibinayad*, *Sukli*, *Mamimili*, …). A
 bare `$` is the dollar of the country the document is from (AUD in Australia, CAD in Canada) and USD anywhere else.
+
+## Does it add up?
+
+A document says what its amounts should come to, so what was read can be checked against it:
+
+```java
+ReconciledDocument read = Pdf.reconcile(Path.of("report.pdf"), null);   // or ReconciledDocument.read(name, text)
+Reconciliation r = read.reconciliation();
+r.status();     // VERIFIED, MISMATCH, PARTIAL (nothing to check against) or UNPARSED
+r.diff();       // Optional[USD -20.00]: the rows come to 20.00 less than the total printed
+r.failed();     // each check that failed: what, where, expected, actual
+
+Csv.export(batch, Path.of("out"));   // summary.csv, rows.csv, needs_review.csv
+```
+
+It checks each row (`gross - fee = net`, `quantity x price = amount`), and the rows, `subtotal + tax` and
+`cash - change` against the total, to the cent or to a tolerance you give. `VERIFIED` means the total printed is what the
+document's own amounts come to and no check failed. It cannot tell that a document is genuine, or catch two mistakes that
+cancel out. `needs_review.csv` holds everything else, with the reason, and documents that cover the same period twice.
+
+### Try it on your own files
+
+With [just](https://just.systems), JDK 25 and Maven, from a clone of this repository:
+
+```sh
+just ocr-data                  # once, for scans and images
+just try path/to/folder        # PDFs, images and text files; writes the CSV files to value-object-out/
+```
+
+Your files stay on your machine. `just` lists the rest: tests, benchmarks, and an optional comparison with an LLM.
 
 ## Images and PDFs
 

@@ -45,7 +45,7 @@ public interface BillingDocument extends ValueObject {
      * @throws ValueObjectException if it does not look like any of them
      */
     static BillingDocument parse(String text) {
-        return detect(text).orElseThrow(() -> new ValueObjectException("Not a bill, invoice or receipt"));
+        return detect(text).orElseThrow(() -> new ValueObjectException("Not a bill, invoice, receipt or sales report"));
     }
 
     /**
@@ -58,6 +58,7 @@ public interface BillingDocument extends ValueObject {
         return BillingDocumentReader.kind(text).map(kind -> switch (kind) {
             case RECEIPT -> Receipt.parse(text);
             case INVOICE -> Invoice.parse(text);
+            case REPORT -> SalesReport.parse(text);
             default -> Bill.parse(text);
         });
     }

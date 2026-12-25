@@ -3,7 +3,7 @@
 All notable changes to this library. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/). Until 1.0.0, a minor version may change the API.
 
-## [Unreleased] — 2.0.1
+## [2.0.1] — 2026-12-25
 
 ### Fixed
 - `TableDetector` gives two tables when they are below each other and their columns line up, but the second has a header
@@ -11,11 +11,41 @@ and versions follow [Semantic Versioning](https://semver.org/). Until 1.0.0, a m
 
 - A page that repeats the same labels for every record (a list of cards: `AMOUNT  FEE  NET` with the values under them) is
   one table with a row per card. Every card came out as a table.
+- `Pdf` and `Layout` keep a space between values whose columns touch on the page. `2024` and `5:02 pm`, or `$120.00` and
+  `Payment`, came out as one word.
+- `TableDetector` splits columns whose gutter is no wider than a space: two amounts beside each other are two cells, and
+  an amount that lines up with those of the other rows is a cell of its own. A heading over two columns is two headings.
+- A summary of labels and totals above a table is no longer read as its header, and neither is its first row.
+- One cell that reaches a little over a gutter no longer joins two columns of the whole table.
+- The total of a receipt is the one its words name (`GRAND TOTAL`, `TOTAL`, `NETT`, `AMOUNT DUE`), checked against the
+  cash less the change where both are printed. Cash, change, rounding, discounts and counts were taken for it.
+- `Money` in an unknown currency keeps its cents. `22.60` with no currency printed became `23`.
+- A currency is no longer guessed from a word before a number (`TOP 10`), nor one without cents for amounts that have them.
+- Receipts and invoices that print a date with no label have a date.
+
+### Changed
+- **A date such as `03/04/2026` on a bill, invoice or receipt is read day first** where the document's currency or country
+  writes it so, or another date on it can only be read so. Month first stays the reading for US, Philippine and Canadian
+  documents, and where nothing says. `CalendarDate.parse` itself has not changed.
+- `BillingDocument.detect` finds receipts that have no title, from a total and what was paid, taxed or added up to it, and
+  sales reports. Text that gave nothing before can give a document now.
+- `detectTables` allocates 11 times less, `BillingDocument.detect` 17 times less (`BENCHMARKS.md`).
 
 ### Added
+- `Reconciliation`: whether a document adds up. It checks `gross - fee = net` and `quantity x price = amount` row by row,
+  and the rows, the subtotal and tax, and the cash less the change against the total. The result is `VERIFIED`, `MISMATCH`
+  with the exact difference, `PARTIAL` (nothing to check against) or `UNPARSED`. A total worked out from the other amounts
+  is never `VERIFIED` by them.
+- `ReconciledDocument`: a document of a batch with its reconciliation, and which others cover the same period.
+- `Csv.summary`, `Csv.rows`, `Csv.needsReview`, and `Csv.export` for all three as files.
+- `SalesReport`: a daily or periodic report, with its net and gross sales, fees and period.
+- `Pdf.reconcile` reads a PDF and checks it, over all its pages.
 - `Table.continuedBy` puts a table back together that a page break cut, also in the middle of a row.
 - `Pdf.open` reads a PDF one page at a time (`Pdf.Document`, `Pdf.Page`: text, tables, whether it was scanned) and keeps
   no page in memory.
+
+- `justfile`: `just try <file or folder>` reads your own documents and writes the CSV files, `just test`, and the benchmarks.
+- `benchmark/`: 2.0.0, 2.0.1, and 2.0.1 with an LLM for what it cannot verify, through the Claude API or Claude Code.
 
 ### Demo
 - **Add files** reads single files too, and **Stop** leaves the rest unread. Files can be dropped on the window.

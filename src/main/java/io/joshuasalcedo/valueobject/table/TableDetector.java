@@ -74,6 +74,11 @@ public final class TableDetector {
 
     private static final Pattern NUMBER = Pattern.compile(
             "^[(+-]?\\s*[$€£¥₱₹]?\\s*\\d[\\d,' ]*(?:[.]\\d+)?\\s*\\)?\\s*%?$");
+    /** An amount as printed: with a currency symbol, or with cents. A bare count is not one. */
+    private static final Pattern PRINTED_AMOUNT = Pattern.compile(
+            "[(+-]?[$€£¥₱₹]-?\\d[\\d,]*(?:\\.\\d+)?\\)?|[(+-]?\\d[\\d,]*\\.\\d{2}\\)?");
+    /** What the cells of the text being read are: a cell is asked about many times on the way to a table. */
+    private static final ScopedValue<Map<String, Optional<ValueObject.Type>>> SEEN = ScopedValue.newInstance();
     private static final Pattern RULE_LINE = Pattern.compile("^[\\s\\-=_+|:~*]{3,}$");
     private static final Pattern PLAIN_CELL = Pattern.compile("\\S+(?: \\S+)*");
     private static final Pattern TSV_HEADER = Pattern.compile("^level\\tpage_num\\tblock_num", Pattern.MULTILINE);
@@ -89,6 +94,10 @@ public final class TableDetector {
      * @param text Tesseract TSV, positioned words, or plain text
      */
     public static List<Table> detect(@Nullable String text) {
+        return SEEN.isBound() ? detectIn(text) : ScopedValue.where(SEEN, new HashMap<>()).call(() -> detectIn(text));
+    }
+
+    private static List<Table> detectIn(@Nullable String text) {
         if (text == null || text.isBlank()) return List.of();
         if (TSV_HEADER.matcher(text).find()) return fromTsv(text);
         List<Word> positioned = positioned(text);
@@ -107,6 +116,15 @@ public final class TableDetector {
      * @param words the page's words with their boxes, in any order
      */
     public static List<Table> detect(int page, List<Word> words) {
+        return SEEN.isBound() ? detectIn(page, words) : ScopedValue.where(SEEN, new HashMap<>()).call(() -> detectIn(page, words));
+    }
+
+    /** As {@link ValueObject#identify}, asked once per text while a page is read. */
+    static Optional<ValueObject.Type> identify(String text) {
+        return SEEN.isBound() ? SEEN.get().computeIfAbsent(text, ValueObject::identify) : ValueObject.identify(text);
+    }
+
+    private static List<Table> detectIn(int page, List<Word> words) {
         List<Line> lines = wordLines(words);
         return tables(page, lines, true).stream().map(t -> t.withText(lines.stream()
                         .filter(l -> l.number() >= t.firstLine() && l.number() <= t.lastLine() && !l.cells().isEmpty())
@@ -117,8 +135,14 @@ public final class TableDetector {
 
     // ── Reading the input ─────────────────────────────────────────────────
 
-    /** A cell: its text and horizontal extent. */
-    record Cell(String text, double x, double right) {
+    /** A cell: its text, its horizontal extent, and its words where they are known. */
+    record Cell(String text, double x, double right, List<Word> words) {
+
+        /** A cell taken as a whole. */
+        Cell(String text, double x, double right) {
+            this(text, x, right, List.of());
+        }
+
         double overlap(double left, double r) {
             return Math.min(right, r) - Math.max(x, left);
         }
@@ -216,12 +240,33 @@ public final class TableDetector {
                 hardCells(s.split("\t", -1), cells);
             } else {
                 Matcher m = PLAIN_CELL.matcher(s);
-                while (m.find()) cells.add(new Cell(m.group(), m.start(), m.end()));
+                while (m.find()) plainCells(m.group(), m.start(), cells);
             }
             lines.add(new Line(i, cells, blank, false));
             blank = false;
         }
         return lines;
+    }
+
+    /** A run of words one space apart: one cell, but for amounts beside each other, which are a cell each. */
+    private static void plainCells(String run, int x, List<Cell> cells) {
+        if (run.indexOf(' ') < 0) {
+            cells.add(new Cell(run, x, x + run.length()));
+            return;
+        }
+        List<Word> cell = new ArrayList<>();
+        for (int at = 0; at < run.length(); ) {
+            int end = run.indexOf(' ', at);
+            if (end < 0) end = run.length();
+            Word w = new Word(run.substring(at, end), x + at, 0, end - at, 1);
+            if (!cell.isEmpty() && isPrintedAmount(cell.getLast().text()) && isPrintedAmount(w.text())) {
+                cells.add(cellOf(cell));
+                cell = new ArrayList<>();
+            }
+            cell.add(w);
+            at = end + 1;
+        }
+        cells.add(cellOf(cell));
     }
 
     /** Cells split by a delimiter: placed by position, so the n-th cells of all rows line up. */
@@ -268,7 +313,8 @@ public final class TableDetector {
                 if (!cell.isEmpty()) {
                     Word last = cell.getLast();
                     double charWidth = Math.max(1, last.width() / Math.max(1, last.text().length()));
-                    if (w.x() - (last.x() + last.width()) > 2.2 * charWidth) {
+                    if (w.x() - (last.x() + last.width()) > 2.2 * charWidth
+                            || (isPrintedAmount(last.text()) && isPrintedAmount(w.text()))) {
                         cells.add(cellOf(cell));
                         cell = new ArrayList<>();
                     }
@@ -284,14 +330,19 @@ public final class TableDetector {
 
     /** A cell OCR made of a scanned border or speck: no letters or digits, or one lone letter or mark. */
     private static boolean isScanNoise(Cell c) {
-        String core = c.text().replaceAll("[^\\p{L}\\p{N}]", "");
-        return core.isEmpty() || (core.length() == 1 && !Character.isDigit(core.charAt(0)));
+        int letters = 0;
+        for (int i = 0; i < c.text().length(); i++) {
+            if (Character.isDigit(c.text().charAt(i))) return false;
+            if (Character.isLetterOrDigit(c.text().charAt(i)) && ++letters > 1) return false;
+        }
+        return true;
     }
 
     private static Cell cellOf(List<Word> words) {
         Word last = words.getLast();
+        if (words.size() == 1) return new Cell(last.text(), last.x(), last.x() + last.width());
         return new Cell(words.stream().map(Word::text).collect(Collectors.joining(" ")), words.getFirst().x(),
-                last.x() + last.width());
+                last.x() + last.width(), List.copyOf(words));
     }
 
     // ── Finding tables ────────────────────────────────────────────────────
@@ -337,6 +388,7 @@ public final class TableDetector {
         close(block, blocks);
 
         double unit = unit(lines, positioned);
+        blocks.replaceAll(b -> narrowGutters(b, unit, false));
         // 2. rows are often apart (tall bordered rows on a page, blank lines in OCR text): blocks whose columns line
         //    up are one table, unless the next one has a header of its own; so is a block of wrapped one-cell lines
         //    between two such blocks
@@ -360,10 +412,143 @@ public final class TableDetector {
             while (!b.isEmpty() && b.getLast().cells().size() < 2) b.removeLast();
             while (!b.isEmpty() && b.getFirst().cells().size() < 2) b.removeFirst();
             if (b.stream().filter(l -> l.cells().size() >= 2).count() < 2) continue;
-            Table t = build(page, List.copyOf(b));
+            // rows that stood apart are together now, so their gutters show
+            List<Line> split = narrowGutters(b, unit, false);
+            Table t = build(page, List.copyOf(narrowGutters(split.subList(headingLine(split), split.size()), unit, true)));
             if (t != null) out.add(t);
         }
         return out;
+    }
+
+    /**
+     * The line the table starts on when a summary of labels and values stands right above it ({@code "Total  12.00"}): the
+     * first row of three or more headings that is wider than every line above it and has a row of data as wide under it.
+     */
+    private static int headingLine(List<Line> block) {
+        int widest = 0;
+        for (int i = 0; i + 2 < block.size(); i++) {
+            int width = block.get(i).cells().size();
+            if (i > 0 && width >= 3 && width > widest && isHeaderRow(texts(block.get(i)))) {
+                int next = i + 1;
+                while (next < block.size() - 1 && block.get(next).cells().size() < 2) next++;
+                if (block.get(next).cells().size() >= width - 1 && !isHeaderRow(texts(block.get(next)))) return i;
+            }
+            widest = Math.max(widest, width);
+        }
+        return 0;
+    }
+
+    /**
+     * Splits the cells that run over a gutter too narrow to see on one line. The rows with amounts show where the columns
+     * are: a word that follows an amount at the same place in most rows starts a column, an amount that lines up with
+     * those of other rows is a cell of its own, and a heading over two columns is two headings.
+     *
+     * @param headed whether the lines above the first row are its headings
+     */
+    private static List<Line> narrowGutters(List<Line> block, double unit, boolean headed) {
+        if (block.stream().filter(TableDetector::hasAmounts).count() < 3) return block;
+        List<Line> out = new ArrayList<>(block);
+
+        // words after an amount: "$12.00 Payment", "$2.40 Tip" (not "12.00 USD", which is one value)
+        List<Double> after = new ArrayList<>();
+        for (Line l : out) {
+            for (Cell c : l.cells()) if (followsAmount(c)) after.add(c.words().get(1).x());
+        }
+        for (Double x : after) {
+            if (after.stream().filter(o -> Math.abs(o - x) <= unit).count() >= Math.max(3, after.size() * MAJORITY)) {
+                out.replaceAll(l -> split(l, c -> followsAmount(c) && Math.abs(c.words().get(1).x() - x) <= unit ? new int[] {1} : null));
+                break;
+            }
+        }
+
+        // an amount after words: "5:02 PM $120.00" where the other rows' amounts end (or start) at the same place
+        List<Cell> amounts = new ArrayList<>();
+        for (Line l : out) {
+            for (Cell c : l.cells()) {
+                if (c.words().isEmpty() && isPrintedAmount(c.text())) amounts.add(c);
+                for (Word w : c.words()) if (isPrintedAmount(w.text())) amounts.add(cellOf(List.of(w)));
+            }
+        }
+        out.replaceAll(l -> split(l, c -> {
+            if (c.words().size() < 2 || !isPrintedAmount(c.words().getLast().text())) return null;
+            return inColumn(c.words().getLast(), amounts, unit) ? new int[] {c.words().size() - 1} : null;
+        }));
+        // words after an amount that is in a column, wherever the words start: "$12.00   centred text"
+        out.replaceAll(l -> split(l, c -> followsAmount(c) && !Character.isDigit(c.text().charAt(0))
+                && inColumn(c.words().getFirst(), amounts, unit) ? new int[] {1} : null));
+
+        if (!headed) return out;                             // what is above the rows may not be their headings yet
+        // headings: the lines of words above the first row
+        List<Line> rows = out.stream().filter(TableDetector::hasAmounts).toList();
+        List<Span> spans = spans(rows);
+        for (int i = 0; i < out.size() && !hasAmounts(out.get(i)); i++) {
+            if (out.get(i).cells().size() >= spans.size()) continue;
+            Line loose = split(out.get(i), c -> headings(c, spans, false));   // a heading a little beside its column
+            out.set(i, loose.cells().size() == spans.size() ? loose : split(out.get(i), c -> headings(c, spans, true)));
+        }
+        return out;
+    }
+
+    /** Whether an amount lines up with those of other rows: by its left edge, its right edge or its middle. */
+    private static boolean inColumn(Word w, List<Cell> amounts, double unit) {
+        int left = 0;
+        int right = 0;
+        int middle = 0;
+        for (Cell a : amounts) {
+            if (Math.abs(a.x() - w.x()) <= unit) left++;
+            if (Math.abs(a.right() - w.x() - w.width()) <= unit) right++;
+            if (Math.abs((a.x() + a.right()) / 2 - w.x() - w.width() / 2) <= unit) middle++;
+        }
+        return Math.max(middle, Math.max(left, right)) >= 3;
+    }
+
+    /** Two or more amounts in cells of their own: a row of a table of amounts. */
+    private static boolean hasAmounts(Line l) {
+        int n = 0;
+        for (Cell c : l.cells()) {
+            if (isPrintedAmount(c.words().isEmpty() ? c.text() : c.words().getFirst().text())
+                    || (!c.words().isEmpty() && isPrintedAmount(c.words().getLast().text()))) n++;
+        }
+        return n >= 2;
+    }
+
+    private static boolean followsAmount(Cell c) {
+        return c.words().size() >= 2 && isPrintedAmount(c.words().getFirst().text())
+                && identify(c.words().get(0).text() + " " + c.words().get(1).text()).isEmpty();
+    }
+
+    /** Where a heading goes from one column to the next; when {@code over}, every word must stand over its column. */
+    private static int @Nullable [] headings(Cell c, List<Span> spans, boolean over) {
+        if (c.words().size() < 2 || c.text().chars().anyMatch(Character::isDigit)) return null;
+        List<Integer> cuts = new ArrayList<>();
+        int previous = -1;
+        for (int i = 0; i < c.words().size(); i++) {
+            Word w = c.words().get(i);
+            Cell alone = new Cell(w.text(), w.x(), w.x() + w.width());
+            int best = bestSpan(spans, alone);
+            if (over && alone.overlap(spans.get(best).left, spans.get(best).right) <= 0) return null;
+            if (i > 0 && best != previous) cuts.add(i);
+            previous = best;
+        }
+        return cuts.isEmpty() ? null : cuts.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    /** The line with its cells cut before the words {@code cuts} names, or as it is. */
+    private static Line split(Line line, Function<Cell, int @Nullable []> cuts) {
+        List<Cell> cells = null;
+        for (int i = 0; i < line.cells().size(); i++) {
+            Cell c = line.cells().get(i);
+            int[] at = c.words().isEmpty() ? null : cuts.apply(c);
+            if (at != null && cells == null) cells = new ArrayList<>(line.cells().subList(0, i));
+            if (cells == null) continue;
+            int from = 0;
+            for (int cut : at == null ? new int[0] : at) {
+                cells.add(cellOf(c.words().subList(from, cut)));
+                from = cut;
+            }
+            cells.add(from == 0 ? c : cellOf(c.words().subList(from, c.words().size())));
+        }
+        return cells == null ? line : new Line(line.number(), cells, line.gapBefore(), line.rule(), line.y());
     }
 
     private static void close(List<Line> block, List<List<Line>> blocks) {
@@ -647,12 +832,33 @@ public final class TableDetector {
     private static boolean isAmount(String cell) {
         if (cell.isEmpty()) return false;
         if (isNumber(cell)) return true;
-        Optional<ValueObject.Type> t = ValueObject.identify(cell);
+        Optional<ValueObject.Type> t = identify(cell);
         return t.filter(x -> x == ValueObject.Type.MONEY || x == ValueObject.Type.QUANTITY || x == ValueObject.Type.PERCENTAGE)
                 .isPresent();
     }
 
     /** Column extents: the cells of the most common row shape, merged where they overlap; other cells join or add. */
+    /**
+     * The lines whose cells each keep to their own column, clear of the middle of the columns beside it; empty when too
+     * few do, as when rows of as many cells leave out different columns.
+     */
+    private static List<Line> regular(List<Line> lines, int width) {
+        if (lines.size() < 5) return List.of();
+        double[] middle = new double[width];
+        for (int c = 0; c < width; c++) {
+            int col = c;
+            middle[c] = lines.stream().map(l -> l.cells().get(col)).mapToDouble(x -> (x.x() + x.right()) / 2).sorted().toArray()[lines.size() / 2];
+        }
+        List<Line> regular = lines.stream().filter(l -> {
+            for (int c = 0; c < width; c++) {
+                Cell cell = l.cells().get(c);
+                if ((c > 0 && cell.x() <= middle[c - 1]) || (c + 1 < width && cell.right() >= middle[c + 1])) return false;
+            }
+            return true;
+        }).toList();
+        return regular.size() >= lines.size() * 0.8 ? regular : List.of();
+    }
+
     private static List<Span> spans(List<Line> lines) {
         Map<Integer, Long> shapes = lines.stream().filter(l -> l.cells().size() >= 2)
                 .collect(Collectors.groupingBy(l -> l.cells().size(), Collectors.counting()));
@@ -660,14 +866,24 @@ public final class TableDetector {
                 .max(Map.Entry.<Integer, Long>comparingByValue().thenComparing(Map.Entry.comparingByKey()))
                 .map(Map.Entry::getKey).orElse(2);
 
-        List<Cell> seed = lines.stream().filter(l -> l.cells().size() == mode).flatMap(l -> l.cells().stream())
-                .sorted(Comparator.comparingDouble(Cell::x)).toList();
+        List<Line> usual = lines.stream().filter(l -> l.cells().size() == mode).toList();
+        List<Line> regular = regular(usual, mode);
         List<Span> spans = new ArrayList<>();
-        for (Cell c : seed) {
-            if (!spans.isEmpty() && c.x() < spans.getLast().right) {
-                spans.getLast().right = Math.max(spans.getLast().right, c.right());
-            } else {
-                spans.add(new Span(c.x(), c.right()));
+        if (!regular.isEmpty()) {
+            // every nth cell is the nth column's, though a heading may reach a little over the column beside it
+            for (int c = 0; c < mode; c++) {
+                int col = c;
+                double left = regular.stream().mapToDouble(l -> l.cells().get(col).x()).min().orElseThrow();
+                double right = regular.stream().mapToDouble(l -> l.cells().get(col).right()).max().orElseThrow();
+                spans.add(new Span(left, right));
+            }
+        } else {
+            for (Cell c : usual.stream().flatMap(l -> l.cells().stream()).sorted(Comparator.comparingDouble(Cell::x)).toList()) {
+                if (!spans.isEmpty() && c.x() < spans.getLast().right) {
+                    spans.getLast().right = Math.max(spans.getLast().right, c.right());
+                } else {
+                    spans.add(new Span(c.x(), c.right()));
+                }
             }
         }
         for (Line l : lines) {
@@ -722,13 +938,13 @@ public final class TableDetector {
                 List<String[]> both = rows.stream().filter(r -> !r[a].isEmpty() && !r[a + 1].isEmpty()).toList();
                 if (both.size() < 2) continue;
                 Map<ValueObject.Type, Long> joined = both.stream()
-                        .map(r -> ValueObject.identify(r[a] + " " + r[a + 1])).flatMap(Optional::stream)
+                        .map(r -> identify(r[a] + " " + r[a + 1])).flatMap(Optional::stream)
                         .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
                 Optional<ValueObject.Type> together = majority(joined, both.size());
                 if (together.isEmpty()) continue;
                 ValueObject.Type t = together.get();
-                long aloneA = both.stream().filter(r -> ValueObject.identify(r[a]).filter(t::equals).isPresent()).count();
-                long aloneB = both.stream().filter(r -> ValueObject.identify(r[a + 1]).filter(t::equals).isPresent()).count();
+                long aloneA = both.stream().filter(r -> identify(r[a]).filter(t::equals).isPresent()).count();
+                long aloneB = both.stream().filter(r -> identify(r[a + 1]).filter(t::equals).isPresent()).count();
                 if (aloneA >= both.size() * MAJORITY || aloneB >= both.size() * MAJORITY) continue;
                 rows = rows.stream().map(r -> {
                     String[] n = new String[r.length - 1];
@@ -771,7 +987,7 @@ public final class TableDetector {
     private static Profile profile(List<String> cells) {
         if (cells.isEmpty()) return new Profile(null, false);
         Map<ValueObject.Type, Long> types = new LinkedHashMap<>();
-        for (String s : cells) ValueObject.identify(s).ifPresent(t -> types.merge(t, 1L, Long::sum));
+        for (String s : cells) identify(s).ifPresent(t -> types.merge(t, 1L, Long::sum));
         long numbers = cells.stream().filter(TableDetector::isNumber).count();
         return new Profile(majority(types, cells.size()).orElse(null), numbers >= cells.size() * MAJORITY);
     }
@@ -793,7 +1009,7 @@ public final class TableDetector {
         if (filled == 0) return false;
         for (String s : row) {
             if (s.isEmpty()) continue;
-            if (isNumber(s) || ValueObject.identify(s).isPresent() || !s.matches(".*\\p{L}.*")) return false;
+            if (isNumber(s) || identify(s).isPresent() || s.chars().noneMatch(Character::isLetter)) return false;
         }
         return true;
     }
@@ -804,6 +1020,11 @@ public final class TableDetector {
             if ((profiles[c].type() != null || profiles[c].numeric()) && !row[c].isEmpty()) return true;
         }
         return false;
+    }
+
+    /** An amount as printed ({@code $3.60}, {@code 1,250.00}): two of them side by side are two columns. */
+    static boolean isPrintedAmount(String s) {
+        return PRINTED_AMOUNT.matcher(s).matches();
     }
 
     private static boolean isNumber(String s) {

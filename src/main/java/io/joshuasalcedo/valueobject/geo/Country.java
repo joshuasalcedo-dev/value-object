@@ -7,7 +7,9 @@ import io.joshuasalcedo.valueobject.core.ValueObject;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static io.joshuasalcedo.valueobject.geo.Continent.*;
@@ -599,16 +601,21 @@ public enum Country implements ValueObject {
         if (value == null || value.isBlank()) {
             return null;
         }
-        String trimmed = value.trim();
-        return Arrays.stream(values())
-                .filter(country ->
-                        country.code.equalsIgnoreCase(trimmed)
-                                || country.name().equalsIgnoreCase(trimmed)
-                                || country.displayName.equalsIgnoreCase(trimmed)
-                                || country.demonym.matches(trimmed)
-                )
-                .findFirst()
-                .orElse(null);
+        return ByAnyForm.INDEX.get(Demonym.key(value.trim()));
+    }
+
+    /** Every form of every country, ignoring case; a form several countries share is the first one's. */
+    private static final class ByAnyForm {
+        static final Map<String, Country> INDEX = new HashMap<>();
+
+        static {
+            for (Country c : values()) {
+                INDEX.putIfAbsent(Demonym.key(c.code), c);
+                INDEX.putIfAbsent(Demonym.key(c.name()), c);
+                INDEX.putIfAbsent(Demonym.key(c.displayName), c);
+                for (String form : c.demonym.forms()) INDEX.putIfAbsent(Demonym.key(form), c);
+            }
+        }
     }
 
     /**

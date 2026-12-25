@@ -5,8 +5,9 @@ import org.jspecify.annotations.Nullable;
 import io.joshuasalcedo.valueobject.core.ValueObject;
 
 
-import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -430,9 +431,7 @@ public enum Language implements ValueObject {
      * @return the language, or empty when none has that code
      */
     public static Optional<Language> fromCode(String code) {
-        return Arrays.stream(values())
-                .filter(language -> language.code.equalsIgnoreCase(code))
-                .findFirst();
+        return code == null ? Optional.empty() : Optional.ofNullable(Index.CODES.get(Demonym.key(code)));
     }
 
     /**
@@ -442,9 +441,20 @@ public enum Language implements ValueObject {
      * @return the language, or empty when none has that name
      */
     public static Optional<Language> fromName(String name) {
-        return Arrays.stream(values())
-                .filter(language -> language.displayName.equalsIgnoreCase(name))
-                .findFirst();
+        return name == null ? Optional.empty() : Optional.ofNullable(Index.NAMES.get(Demonym.key(name)));
+    }
+
+    /** The languages by code and by name, ignoring case. */
+    private static final class Index {
+        static final Map<String, Language> CODES = new HashMap<>();
+        static final Map<String, Language> NAMES = new HashMap<>();
+
+        static {
+            for (Language l : values()) {
+                CODES.putIfAbsent(Demonym.key(l.code), l);
+                NAMES.putIfAbsent(Demonym.key(l.displayName), l);
+            }
+        }
     }
 
 

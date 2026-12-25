@@ -27,6 +27,7 @@ import io.joshuasalcedo.valueobject.financial.Money;
 import io.joshuasalcedo.valueobject.financial.PaymentTerms;
 import io.joshuasalcedo.valueobject.financial.Percentage;
 import io.joshuasalcedo.valueobject.financial.Receipt;
+import io.joshuasalcedo.valueobject.financial.SalesReport;
 import io.joshuasalcedo.valueobject.geo.Continent;
 import io.joshuasalcedo.valueobject.geo.Coordinates;
 import io.joshuasalcedo.valueobject.geo.Country;
@@ -304,6 +305,8 @@ public interface ValueObject {
         RECEIPT(Receipt.class, null, false),
         /** {@link RecurrenceInterval}. */
         RECURRENCE_INTERVAL(RecurrenceInterval.class, null, false),
+        /** {@link SalesReport}. */
+        SALES_REPORT(SalesReport.class, null, false),
         /** {@link Slug}. */
         SLUG(Slug.class, null, false),
         /** {@link Table}. */
@@ -421,6 +424,7 @@ public interface ValueObject {
                 case RACE -> Parse.Race(value);
                 case RECEIPT -> Parse.Receipt(value);
                 case RECURRENCE_INTERVAL -> Parse.RecurrenceInterval(value);
+                case SALES_REPORT -> Parse.SalesReport(value);
                 case SLUG -> Parse.Slug(value);
                 case TABLE -> Parse.Table(value);
                 case UNIT_OF_MEASURE -> Parse.UnitOfMeasure(value);
@@ -513,6 +517,7 @@ public interface ValueObject {
                 case RACE -> Validate.RACE;
                 case RECEIPT -> Validate.RECEIPT;
                 case RECURRENCE_INTERVAL -> Validate.RECURRENCE_INTERVAL;
+                case SALES_REPORT -> Validate.SALES_REPORT;
                 case SLUG -> Validate.SLUG;
                 case TABLE -> Validate.TABLE;
                 case UNIT_OF_MEASURE -> Validate.UNIT_OF_MEASURE;
@@ -1423,6 +1428,19 @@ public interface ValueObject {
         }
 
         /**
+         * Makes a {@link SalesReport} from anything its factories take.
+         *
+         * @param value a {@link SalesReport}, or a String ({@code SalesReport.parse})
+         * @return it as a {@link SalesReport}
+         */
+        public static SalesReport SalesReport(@Nullable Object value) {
+            return Parsing.parse(Type.SALES_REPORT, SalesReport.class, value, v -> {
+                if (v instanceof CharSequence a0) return Parsing.firstOf(a0.toString(), x -> SalesReport.parse(x));
+                return null;
+            });
+        }
+
+        /**
          * Makes a {@link Slug} from anything its factories take.
          *
          * @param value a {@link Slug}, or a String ({@code Slug.parse}, {@code Slug.of}, its constructor)
@@ -1642,6 +1660,8 @@ public interface ValueObject {
         public static final Check<Receipt> RECEIPT = new Check<>(Type.RECEIPT, Parse::Receipt);
         /** Checks for {@link RecurrenceInterval}. */
         public static final RecurrenceIntervalCheck RECURRENCE_INTERVAL = new RecurrenceIntervalCheck();
+        /** Checks for {@link SalesReport}. */
+        public static final Check<SalesReport> SALES_REPORT = new Check<>(Type.SALES_REPORT, Parse::SalesReport);
         /** Checks for {@link Slug}. */
         public static final Check<Slug> SLUG = new Check<>(Type.SLUG, Parse::Slug);
         /** Checks for {@link Table}. */

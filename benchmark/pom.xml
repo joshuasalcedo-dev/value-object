@@ -12,6 +12,7 @@
     <name>value-object benchmark</name>
 
     <properties>
+        <value-object.version>2.0.1-SNAPSHOT</value-object.version>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <jmh.version>1.37</jmh.version>
@@ -19,9 +20,14 @@
 
     <dependencies>
         <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <version>3.0.8</version>
+        </dependency>
+        <dependency>
             <groupId>io.joshuasalcedo</groupId>
             <artifactId>value-object</artifactId>
-            <version>2.0.1-SNAPSHOT</version>
+            <version>${value-object.version}</version>
         </dependency>
         <dependency>
             <groupId>org.bytedeco</groupId>

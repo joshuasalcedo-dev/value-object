@@ -82,7 +82,8 @@ public final class Layout {
                     double gap = w.x() - (last.x() + last.width());
                     // the gap in the line's own character width: big text has wide spaces
                     double own = Math.max(charWidth, last.width() / Math.max(1, last.text().length()));
-                    boolean wide = gap > 1.6 * own;
+                    // two amounts are two columns, however narrow the gutter
+                    boolean wide = gap > 1.6 * own || (TableDetector.isPrintedAmount(last.text()) && TableDetector.isPrintedAmount(w.text()));
                     int minimum = s.length() + (wide ? 2 : 1);   // a wide gap stays a cell break
                     column = wide ? Math.max(column, minimum) : minimum;  // a word gap is one space
                 }

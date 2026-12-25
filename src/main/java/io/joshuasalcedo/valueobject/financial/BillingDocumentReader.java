@@ -51,7 +51,7 @@ import java.util.regex.Pattern;
  */
 final class BillingDocumentReader {
 
-    enum Kind { BILL, INVOICE, RECEIPT }
+    enum Kind { BILL, INVOICE, RECEIPT, REPORT }
 
     private BillingDocumentReader() {}
 
@@ -85,13 +85,27 @@ final class BillingDocumentReader {
             if (line.matches(".*\\b(tax )?invoice\\b.*") && !line.contains("number")) score.merge(Kind.INVOICE, 6, Integer::sum);
             if (line.contains("statement of account") || line.matches(".*\\bbill(ing)?\\b(?! (to|from)).*")) score.merge(Kind.BILL, 6, Integer::sum);
         }
+        for (String line : top) {
+            if (REPORT_TITLE.matcher(line).find()) score.merge(Kind.REPORT, 10, Integer::sum);
+        }
+        if (NET_SALES.matcher(text).find()) score.merge(Kind.REPORT, 8, Integer::sum);
+        if (REPORT_HEADING.matcher(text).find()) score.merge(Kind.REPORT, 8, Integer::sum);
         return score.entrySet().stream().max(Map.Entry.comparingByValue())
-                .filter(e -> e.getValue() >= 5).map(Map.Entry::getKey);
+                .filter(e -> e.getValue() >= 5).map(Map.Entry::getKey)
+                // no word says what it is: a total with what was paid or taxed is a till's receipt
+                .or(() -> AmountLines.of(text.lines().toList()).isSale() ? Optional.of(Kind.RECEIPT) : Optional.empty());
     }
+
+    private static final Pattern REPORT_TITLE = Pattern.compile(
+            "\\b(?:sales|revenue|earnings|settlement|payouts?|transactions?) (?:report|summary)\\b|\\b[xz][ -]report\\b");
+    private static final Pattern NET_SALES = Pattern.compile("(?im)^\\s*(?:total )?net sales\\b");
+    /** The headings of a table of transactions: gross, what was taken from it, net. */
+    private static final Pattern REPORT_HEADING = Pattern.compile("(?i)\\b(?:gross|amount?)\\b.*\\b(?:fees?|commissions?)\\b.*\\bnet\\b");
+    private static final Map<String, Pattern> WORDS = new java.util.concurrent.ConcurrentHashMap<>();
 
     private static void add(Map<Kind, Integer> score, Kind kind, String text, int weight, String... words) {
         for (String w : words) {
-            if (Pattern.compile("\\b" + Pattern.quote(w) + "\\b").matcher(text).find()) score.merge(kind, weight, Integer::sum);
+            if (text.contains(w) && WORDS.computeIfAbsent(w, x -> Pattern.compile("\\b" + Pattern.quote(x) + "\\b")).matcher(text).find()) score.merge(kind, weight, Integer::sum);
         }
     }
 
@@ -130,6 +144,23 @@ final class BillingDocumentReader {
         Optional<LocalDate> paidOn = r.date(Field.PAID_ON).or(() -> r.date(Field.DATE));
         return new Receipt.Data(r.fields(Set.of(Field.METHOD, Field.PAID_ON, Field.PAID, Field.CHANGE, Field.REFERENCE)),
                 r.string(Field.METHOD), paidOn, r.money(Field.PAID), r.money(Field.CHANGE), r.string(Field.REFERENCE));
+    }
+
+    static SalesReport salesReport(String text) {
+        Read r = new Read(text, Kind.REPORT);
+        Optional<DateRange> period = r.period();
+        if (period.isEmpty()) {
+            for (String line : r.text.lines().filter(l -> !l.isBlank()).limit(8).toList()) {
+                DateRange range = range(line);
+                if (range != null) {
+                    period = Optional.of(range);
+                    break;
+                }
+            }
+        }
+        BillingDocument.Fields fields = r.fields(Set.of(Field.PERIOD));
+        if (period.isEmpty() && fields.date() != null) period = Optional.of(DateRange.of(fields.date(), fields.date()));
+        return new SalesReport.Data(fields, r.printed(AmountLines.Role.GROSS), r.printed(AmountLines.Role.FEES), period);
     }
 
     // ── Labels ────────────────────────────────────────────────────────────
@@ -203,10 +234,39 @@ final class BillingDocumentReader {
         }
     }
 
+    /** A known label as the start of a cell: its first word, and the whole with any punctuation between its words. */
+    private record Prefix(String word, Pattern pattern) {}
+
+    /** The known labels by their first letter. */
+    private static final Map<Character, List<Prefix>> PREFIXES = new HashMap<>();
+    static {
+        for (String label : LABELS.keySet()) {
+            if (label.length() < 3) continue;
+            Pattern p = Pattern.compile("^" + Pattern.quote(label).replace(" ", "\\E[\\s.:#]+\\Q") + "\\.?(?=[\\s:#]|$)");
+            PREFIXES.computeIfAbsent(label.charAt(0), k -> new ArrayList<>()).add(new Prefix(label.split(" ")[0], p));
+        }
+    }
+
     /** {@code "Invoice No.:"} -> {@code "invoice no"}; {@code "VAT (12%)"} -> {@code "vat"}. */
     static String normalize(String label) {
-        return label.toLowerCase(Locale.ROOT).replaceAll("\\(.*?\\)", " ").replaceAll("[.:#/*_-]", " ")
-                .replaceAll("\\s+", " ").strip();
+        String lower = label.toLowerCase(Locale.ROOT);
+        StringBuilder out = new StringBuilder(lower.length());
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if (c == '(') {
+                int close = lower.indexOf(')', i);
+                if (close > 0) {
+                    i = close;
+                    c = ' ';
+                }
+            }
+            if (Character.isWhitespace(c) || ".:#/*_-".indexOf(c) >= 0) {
+                if (!out.isEmpty() && out.charAt(out.length() - 1) != ' ') out.append(' ');
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString().strip();
     }
 
     static @Nullable Field field(String label) {
@@ -215,8 +275,9 @@ final class BillingDocumentReader {
         if (exact != null) return exact;
         // a brand or qualifier before a known label: "Paylo Ref No", "Wallet Reference Number"
         String best = null;
+        if (n.indexOf(' ') < 0) return null;
         for (String known : LABELS.keySet()) {
-            if (known.contains(" ") && n.endsWith(" " + known) && n.split(" ").length <= known.split(" ").length + 2
+            if (known.length() < n.length() && known.contains(" ") && n.endsWith(known) && n.endsWith(" " + known) && n.split(" ").length <= known.split(" ").length + 2
                     && (best == null || known.length() > best.length())) best = known;
         }
         return best == null ? null : LABELS.get(best);
@@ -269,6 +330,8 @@ final class BillingDocumentReader {
         final Map<Field, Money> tableTotals = new EnumMap<>(Field.class);
 
         final Kind kind;
+        final AmountLines amounts;
+        private final boolean dayFirst;
 
         Read(String input, Kind kind) {
             this.kind = kind;
@@ -281,6 +344,7 @@ final class BillingDocumentReader {
                 while (m.find()) cells.add(new Cell(m.group(), m.start(), m.end()));
                 lines.add(cells);
             }
+            this.amounts = AmountLines.of(text.lines().toList());
             readPairs();
             this.found = ValueObject.scan(text);
             Map<ValueObject.Type, List<ValueObject>> byType = new EnumMap<>(ValueObject.Type.class);
@@ -288,6 +352,7 @@ final class BillingDocumentReader {
             this.detected = byType;
             readParties();
             this.currency = currency();
+            this.dayFirst = dayFirst();
             this.tables = ValueObject.tables(text);
             readLineItems();
         }
@@ -396,10 +461,10 @@ final class BillingDocumentReader {
         private static @Nullable String knownPrefix(String cell) {
             String lower = cell.toLowerCase(Locale.ROOT);
             String best = null;
-            for (String label : LABELS.keySet()) {
-                if (label.length() < 3) continue;
-                Matcher m = Pattern.compile("^" + Pattern.quote(label).replace(" ", "\\E[\\s.:#]+\\Q") + "\\.?(?=[\\s:#]|$)")
-                        .matcher(lower);
+            if (lower.isEmpty()) return null;
+            for (Prefix p : PREFIXES.getOrDefault(lower.charAt(0), List.of())) {
+                if (!lower.startsWith(p.word())) continue;
+                Matcher m = p.pattern().matcher(lower);
                 if (m.find() && (best == null || m.end() > best.length())) best = cell.substring(0, m.end());
             }
             return best;
@@ -436,6 +501,7 @@ final class BillingDocumentReader {
                 case RECEIPT -> l.contains("receipt") || l.startsWith("or ");
                 case INVOICE -> l.contains("invoice") || l.startsWith("document");
                 case BILL -> l.contains("statement") || l.contains("bill");
+                case REPORT -> l.contains("report");
             };
         }
 
@@ -444,7 +510,7 @@ final class BillingDocumentReader {
         }
 
         Optional<LocalDate> date(Field f) {
-            return best(f).map(p -> parseDate(p.value()));
+            return best(f).map(p -> when(p.value()));
         }
 
         Optional<Money> money(Field f) {
@@ -453,6 +519,84 @@ final class BillingDocumentReader {
                             .thenComparingInt(Pair::line))
                     .map(p -> parseMoney(p.value(), currency)).flatMap(Optional::stream).findFirst();
             return labelled.or(() -> Optional.ofNullable(tableTotals.get(f)));
+        }
+
+        /** The amount printed on a line that names it so. */
+        Optional<Money> printed(AmountLines.Role role) {
+            return amounts.last(role).map(e -> money(e.amount()));
+        }
+
+        private Money money(BigDecimal amount) {
+            return Money.of(amount, currency == null ? FiatCurrency.UNKNOWN : currency);
+        }
+
+        /** The total of a till's receipt or a report: its lines say which amount it is, and what was paid checks it. */
+        private Optional<Money> total() {
+            Optional<Money> labelled = money(Field.TOTAL);
+            Optional<AmountLines.Entry> line = kind == Kind.REPORT
+                    ? amounts.last(AmountLines.Role.NET).or(amounts::total) : amounts.total();
+            if (line.isPresent() && (labelled.isEmpty() || kind == Kind.REPORT || kind == Kind.RECEIPT)) {
+                AmountLines.Entry e = line.get();
+                sources.put("total", new BillingDocument.Source("total", e.label(), e.printed(), e.line(), BillingDocument.Form.LABEL_BESIDE));
+                return Optional.of(money(e.amount()));
+            }
+            if (labelled.isPresent()) return labelled;
+            if (kind == Kind.RECEIPT && amounts.paidLessChange().isPresent()) {
+                sources.put("total", new BillingDocument.Source("total", "", "paid less change", -1, BillingDocument.Form.INFERRED));
+                return amounts.paidLessChange().map(this::money);
+            }
+            return money(Field.PAID);
+        }
+
+        /** A date as this document writes them: {@code 03/04/2026} is in April where the day comes first. */
+        private @Nullable LocalDate when(String s) {
+            Matcher m = NUMERIC_DATE.matcher(s);
+            if (dayFirst && m.find()) {
+                LocalDate d = date(m.group(3), m.group(2), m.group(1));
+                if (d != null) return d;
+            }
+            return parseDate(s);
+        }
+
+        /** The first date anywhere on it, for a receipt or report that prints one without a label. */
+        private @Nullable LocalDate anyDate() {
+            Set<Integer> other = new HashSet<>();                // lines of another date: when it is due, what it covers
+            for (Pair p : pairs) if (p.field() == Field.DUE || p.field() == Field.PERIOD) other.add(p.line());
+            for (int i = 0; i < lines.size(); i++) {
+                if (other.contains(i)) continue;
+                for (Cell c : lines.get(i)) {
+                    LocalDate d = when(c.text());
+                    if (d != null && d.getYear() >= 1980 && d.getYear() < 2100) return d;
+                }
+            }
+            return null;
+        }
+
+        /** Whether the day comes before the month: a date that can only be read so says it, else the country's custom. */
+        private boolean dayFirst() {
+            Matcher m = NUMERIC_DATE.matcher(text);
+            while (m.find()) {
+                int a = Integer.parseInt(m.group(1));
+                int b = Integer.parseInt(m.group(2));
+                if (a > 12 && a <= 31 && b <= 12) return true;
+                if (b > 12 && b <= 31 && a <= 12) return false;
+            }
+            if (currency instanceof FiatCurrency fiat && !fiat.isUnknown()) return !MONTH_FIRST.contains(fiat);
+            Country country = country();
+            return country != null && FiatCurrency.forCountry(country).filter(c -> !MONTH_FIRST.contains(c)).isPresent();
+        }
+
+        private static final Set<FiatCurrency> MONTH_FIRST = Set.of(FiatCurrency.USD, FiatCurrency.PHP, FiatCurrency.CAD);
+        private static final Pattern NUMERIC_DATE = Pattern.compile(
+                "(?<![\\d/.-])(\\d{1,2})[/.-](\\d{1,2})[/.-](\\d{4}|\\d{2})(?![\\d/-])");
+
+        private static @Nullable LocalDate date(String year, String month, String day) {
+            try {
+                int y = Integer.parseInt(year);
+                return LocalDate.of(y < 100 ? 2000 + y : y, Integer.parseInt(month), Integer.parseInt(day));
+            } catch (java.time.DateTimeException e) {
+                return null;
+            }
         }
 
         Optional<DateRange> period() {
@@ -490,7 +634,8 @@ final class BillingDocumentReader {
                 for (int i = 0; i < Math.min(lines.size(), 12); i++) {
                     for (Cell c : lines.get(i)) {
                         if (usedCells.contains(i + ":" + c.x())) continue;
-                        if (BUSINESS.matcher(c.text()).find() && c.text().length() <= 50 && !kindWord(c.text())) {
+                        if (BUSINESS.matcher(c.text()).find() && c.text().length() <= 50 && !kindWord(c.text())
+                                && !LONG_NUMBER.matcher(c.text()).find()) {
                             issuer = Party.of(c.text().replaceAll("[.,]+$", ""));
                             issuerHow = new BillingDocument.Source("issuer", "", c.text(), i, BillingDocument.Form.INFERRED);
                             break outer;
@@ -555,7 +700,7 @@ final class BillingDocumentReader {
 
         private static boolean kindWord(String s) {
             return s.toLowerCase(Locale.ROOT).matches(
-                    ".*\\b(receipt|invoice|statement|bill|billing|payment confirmation|official)\\b.*");
+                    ".*\\b(receipt|invoice|statement|bill|billing|payment confirmation|official|report|date)\\b.*");
         }
 
         /** The block a party label names: its value, then the lines below starting at the value's column. */
@@ -654,7 +799,9 @@ final class BillingDocumentReader {
 
         private static final Pattern POSTAL = Pattern.compile("(?<![\\d-])\\d{4,6}(?![\\d-])");
         private static final Pattern BUSINESS = Pattern.compile(
-                "(?i)\\b(inc|llc|ltd|corp|corporation|co|company|gmbh|plc|pty|telecom|bank|cafe|store|shop|restaurant|enterprises?|trading|services)\\b\\.?");
+                "(?i)\\b(inc|llc|ltd|corp|corporation|co|company|gmbh|plc|pty|telecom|bank|cafe|store|shop|restaurant|enterprises?|trading|services|sdn|bhd|berhad|pte|llp|sarl|mart|market|supermarket|hypermarket|hotel|pharmacy|bakery|hardware|stationery|industries|holdings)\\b\\.?");
+        /** A run of digits as a phone or a company number has. */
+        private static final Pattern LONG_NUMBER = Pattern.compile("\\d{4}");
 
         /** The country of a city named in the line ("Cebu City" -> Philippines). */
         static @Nullable Country cityCountry(String line) {
@@ -782,15 +929,39 @@ final class BillingDocumentReader {
 
         // currency
 
+        private static final Pattern CENTS = Pattern.compile("[.,]\\d{2}$");
         private static final Pattern CODE_AMOUNT = Pattern.compile("\\b([A-Z]{3})\\s?[$€£¥₱]?\\s?-?\\d|\\d\\s?([A-Z]{3})\\b");
+
+        /** Codes that are also words a receipt prints before a number ("TOP 10", "ALL 5"). */
+        private static final Set<String> WORD_CODES = Set.of("ALL", "TOP", "CUP", "TRY", "MOP", "GEL", "BAM", "RON", "ANG", "SOS", "LAK");
+        /** Symbols made of letters that one currency alone has: RM, Rp, S$. */
+        private static final Map<String, Currency> LETTER_SYMBOLS = new HashMap<>();
+        private static final Pattern LETTER_SYMBOL;
+        static {
+            Set<String> shared = new HashSet<>();
+            for (FiatCurrency c : FiatCurrency.values()) {
+                String symbol = c.symbol();
+                if (symbol.length() < 2 || symbol.equals(c.code()) || !Character.isUpperCase(symbol.charAt(0))) continue;
+                if (LETTER_SYMBOLS.putIfAbsent(symbol, c) != null) shared.add(symbol);
+            }
+            LETTER_SYMBOLS.keySet().removeAll(shared);
+            LETTER_SYMBOL = Pattern.compile("(?<!\\p{L})(" + LETTER_SYMBOLS.keySet().stream()
+                    .sorted(Comparator.comparingInt(String::length).reversed()).map(Pattern::quote)
+                    .collect(java.util.stream.Collectors.joining("|")) + ")(?:\\.?\\s?-?\\d|\\))");
+        }
 
         private @Nullable Currency currency() {
             Map<Currency, Integer> votes = new LinkedHashMap<>();
+            boolean cents = amounts.all().stream().filter(e -> CENTS.matcher(e.printed()).find()).findAny().isPresent();
             Matcher m = CODE_AMOUNT.matcher(text);
             while (m.find()) {
                 String code = m.group(1) != null ? m.group(1) : m.group(2);
-                Currency.tryParse(code).ifPresent(c -> votes.merge(c, 1, Integer::sum));
+                if (WORD_CODES.contains(code)) continue;
+                // a currency without cents cannot be that of amounts printed with them
+                Currency.tryParse(code).filter(c -> !cents || c.decimalPlaces() > 0).ifPresent(c -> votes.merge(c, 1, Integer::sum));
             }
+            Matcher s = LETTER_SYMBOL.matcher(text);
+            while (s.find()) votes.merge(LETTER_SYMBOLS.get(s.group(1)), 1, Integer::sum);
             if (!votes.isEmpty()) {
                 currencyHow = "the currency code most amounts are written with";
                 return votes.entrySet().stream().max(Map.Entry.comparingByValue()).get().getKey();
@@ -828,6 +999,8 @@ final class BillingDocumentReader {
                 }
             }
             for (Address a : addresses) if (a.country() != Country.UNKNOWN) return a.country();
+            Matcher form = LEGAL_FORM.matcher(text);
+            if (form.find()) return LEGAL_FORMS.get(form.group(1).toLowerCase(Locale.ROOT));
             for (List<Cell> line : lines) {
                 for (Cell c : line) {
                     Country found = countryOf(c.text());
@@ -932,7 +1105,7 @@ final class BillingDocumentReader {
         BillingDocument.Fields fields(Set<Field> ownFields) {
             Money subtotal = money(Field.SUBTOTAL).orElse(null);
             Money tax = money(Field.TAX).orElse(null);
-            Money total = money(Field.TOTAL).or(() -> money(Field.PAID)).orElse(null);
+            Money total = total().orElse(null);
             if (total == null && !items.isEmpty() && currency != null) {
                 Money sum = Money.zero(currency);
                 boolean all = true;
@@ -968,11 +1141,15 @@ final class BillingDocumentReader {
             if (country != null) metadata.put("country", country);
 
             LocalDate date = date(Field.DATE).or(() -> date(Field.PAID_ON)).orElse(null);
+            if (date == null && kind != Kind.BILL) date = anyDate();
+            if (date != null && best(Field.DATE).isEmpty() && best(Field.PAID_ON).isEmpty()) {
+                sources.put("date", new BillingDocument.Source("date", "", date.toString(), -1, BillingDocument.Form.INFERRED));
+            }
             source("number", best(Field.NUMBER).isPresent() ? Field.NUMBER : Field.REFERENCE);
             source("date", best(Field.DATE).isPresent() ? Field.DATE : Field.PAID_ON);
             source("subtotal", Field.SUBTOTAL);
             source("tax", Field.TAX);
-            source("total", best(Field.TOTAL).isPresent() ? Field.TOTAL : Field.PAID);
+            if (!sources.containsKey("total")) source("total", best(Field.TOTAL).isPresent() ? Field.TOTAL : Field.PAID);
             for (Field f : ownFields) source(fieldName(f), f);
             for (var e : List.of(Map.entry("subtotal", Field.SUBTOTAL), Map.entry("tax", Field.TAX), Map.entry("total", Field.TOTAL))) {
                 if (!sources.containsKey(e.getKey()) && tableTotals.containsKey(e.getValue())) {
@@ -1083,6 +1260,11 @@ final class BillingDocumentReader {
         SYMBOLS.put("$", FiatCurrency.USD);
     }
 
+    /** Forms of a company that one country's law has. */
+    private static final Map<String, Country> LEGAL_FORMS = Map.of("sdn", Country.MALAYSIA, "bhd", Country.MALAYSIA,
+            "berhad", Country.MALAYSIA, "pte", Country.SINGAPORE, "gmbh", Country.GERMANY, "pty", Country.AUSTRALIA, "pvt", Country.INDIA);
+    private static final Pattern LEGAL_FORM = Pattern.compile("(?i)\\b(sdn|bhd|berhad|pte|gmbh|pty|pvt)\\b");
+
     /** A few cities that name their country on their own ("Cebu City" is in the Philippines). */
     private static final Map<String, Country> CITIES = new HashMap<>();
     static {
@@ -1174,8 +1356,8 @@ final class BillingDocumentReader {
         Matcher m = DATE_TEXT.matcher(s);
         if (!m.find()) return null;
         String d = m.group().replaceAll("\\s+", " ").replace("Sept", "Sep");
-        if (d.matches(".*[/.-]\\d{2}$")) {
-            for (String p : List.of("MM/dd/uu", "M/d/uu", "dd/MM/uu", "d-MMM-uu", "MM-dd-uu", "dd.MM.uu")) {
+        if (d.matches(".*[/. -]\\d{2}$")) {
+            for (String p : List.of("MM/dd/uu", "M/d/uu", "dd/MM/uu", "d-MMM-uu", "d MMM uu", "d MMMM uu", "MM-dd-uu", "dd.MM.uu")) {
                 try {
                     return LocalDate.parse(d, new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern(p)
                             .toFormatter(Locale.ENGLISH));

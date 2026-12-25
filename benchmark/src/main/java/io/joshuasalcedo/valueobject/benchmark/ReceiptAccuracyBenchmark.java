@@ -282,7 +282,7 @@ public final class ReceiptAccuracyBenchmark {
         fails.forEach(s -> System.out.println("  - " + s));
     }
 
-    private static Path findTessdata() {
+    static Path findTessdata() {
         return Ocr.findTessdata("eng")
                 .or(() -> {
                     Path fallback = Path.of(System.getProperty("user.home"), ".tessdata");
@@ -299,7 +299,8 @@ public final class ReceiptAccuracyBenchmark {
     /** Parses receipt amounts across US/PH ("1,234.50") and Indonesian/EU ("15,000", "15.000") conventions. */
     static Optional<BigDecimal> parseAmount(String raw) {
         if (raw == null || raw.isBlank()) return Optional.empty();
-        String cleaned = raw.replaceAll("[^0-9.,]", "").trim();
+        // the point of "Rp. 91,000" is not part of the number
+        String cleaned = raw.replaceAll("[^0-9.,]", "").replaceAll("^[.,]+|[.,]+$", "");
         if (cleaned.isEmpty()) return Optional.empty();
         int lastDot = cleaned.lastIndexOf('.');
         int lastComma = cleaned.lastIndexOf(',');
@@ -353,7 +354,7 @@ public final class ReceiptAccuracyBenchmark {
         return amountInText(text, expected);
     }
 
-    private static Optional<LocalDate> parseDate(String raw) {
+    static Optional<LocalDate> parseDate(String raw) {
         if (raw == null || raw.isBlank()) return Optional.empty();
         String s = raw.trim().replaceAll("\\s+", " ");
         for (DateTimeFormatter fmt : DATE_FORMATS) {

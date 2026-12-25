@@ -5,11 +5,11 @@ import io.joshuasalcedo.valueobject.core.ValueObject;
 
 import org.jspecify.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.stream.Stream;
 
 /**
  * Demonym value object representing the name for inhabitants of a place.
@@ -948,15 +948,24 @@ public enum Demonym implements ValueObject {
     // ========================================================================================
 
     private static boolean matchesInternal(Demonym demonym, String value) {
-        return Stream.concat(
-                Stream.of(
-                        demonym.displayName,
-                        demonym.masculine,
-                        demonym.feminine,
-                        demonym.name()
-                ),
-                Arrays.stream(demonym.alternativeNames)
-        ).anyMatch(name -> name != null && name.equalsIgnoreCase(value));
+        for (String form : demonym.forms()) if (form.equalsIgnoreCase(value)) return true;
+        return false;
+    }
+
+    /** Every form of it: display name, gendered forms, enum name, alternative names. */
+    List<String> forms() {
+        List<String> forms = new ArrayList<>(4 + alternativeNames.length);
+        forms.add(displayName);
+        if (masculine != null) forms.add(masculine);
+        if (feminine != null) forms.add(feminine);
+        forms.add(name());
+        for (String alternative : alternativeNames) if (alternative != null) forms.add(alternative);
+        return forms;
+    }
+
+    /** One key for every casing of a form, as {@link String#equalsIgnoreCase} compares. */
+    static String key(String form) {
+        return form.toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT);
     }
 
     /**

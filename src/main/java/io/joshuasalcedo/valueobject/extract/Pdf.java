@@ -3,6 +3,7 @@ package io.joshuasalcedo.valueobject.extract;
 import io.joshuasalcedo.valueobject.core.ValueObject;
 import io.joshuasalcedo.valueobject.core.ValueObjectException;
 import io.joshuasalcedo.valueobject.extract.Ocr;
+import io.joshuasalcedo.valueobject.financial.ReconciledDocument;
 import io.joshuasalcedo.valueobject.table.Layout;
 import io.joshuasalcedo.valueobject.table.Table;
 import io.joshuasalcedo.valueobject.table.TableDetector;
@@ -24,6 +25,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Reads PDFs into the laid-out text the rest of the library reads: every word at the column of its position on the
@@ -57,6 +60,14 @@ public final class Pdf {
 
     /** A page with fewer words than this in its text layer is taken for a scan. */
     private static final int SCAN_BELOW_WORDS = 3;
+
+    /**
+     * Where two values touch: a narrow column's text ends exactly where the next begins, so no gap says so. A year then a
+     * time ({@code 2024|5:02}), an amount then a word ({@code $120.00|Payment}), an amount then an amount.
+     */
+    private static final Pattern SEAM = Pattern.compile("(?<=(?<!\\d)(?:19|20)\\d{2})(?=\\d{1,2}:\\d{2}(?!\\d))"
+            + "|(?<=[$€£¥₱₹]\\d[\\d,]{0,14}\\.\\d{2})(?=\\p{Lu}\\p{Ll}{2})"
+            + "|(?<=\\d\\.\\d{2})(?=[$€£¥₱₹]\\d)");
 
     private Pdf() {}
 
@@ -177,6 +188,29 @@ public final class Pdf {
     }
 
     /**
+     * Reads a PDF's bill, invoice, receipt or sales report, and checks that its amounts add up. Its tables are read from
+     * where the words stand on the page, which tells narrow columns apart better than its text does.
+     *
+     * @param pdf the file
+     * @param ocr OCR for scanned pages, or null to leave them empty
+     * @return what was read, under the file's name, and whether it adds up
+     * @throws ValueObjectException if it cannot be read (not a PDF, or locked with a password)
+     * @since 2.0.1
+     */
+    public static ReconciledDocument reconcile(Path pdf, @Nullable Ocr ocr) {
+        try (Document doc = open(pdf)) {
+            List<String> texts = new ArrayList<>();
+            List<Table> tables = new ArrayList<>();
+            for (int page = 1; page <= doc.pages(); page++) {
+                Page read = doc.page(page, ocr);
+                texts.add(read.text());
+                tables.addAll(read.tables());
+            }
+            return ReconciledDocument.read(String.valueOf(pdf.getFileName()), String.join("\n\f\n", texts), tables);
+        }
+    }
+
+    /**
      * Reads a PDF page by page.
      *
      * @param pdf the file
@@ -248,16 +282,36 @@ public final class Pdf {
         return words;
     }
 
-    private static void add(List<TextPosition> word, List<TableDetector.Word> words) {
-        if (word.isEmpty()) return;
+    /** Adds a run of letters as a word, or as several when values touch in it. */
+    private static void add(List<TextPosition> run, List<TableDetector.Word> words) {
+        if (run.isEmpty()) return;
         StringBuilder text = new StringBuilder();
-        for (TextPosition p : word) text.append(p.getUnicode());
-        TextPosition first = word.getFirst();
-        TextPosition last = word.getLast();
+        for (TextPosition p : run) text.append(p.getUnicode());
+        int from = 0;
+        int at = 0;                                          // the character run.get(to) starts at
+        int to = 0;
+        Matcher seam = SEAM.matcher(text);
+        while (seam.find()) {
+            while (at < seam.start()) at += run.get(to++).getUnicode().length();
+            if (at != seam.start() || to == from) continue;  // inside one glyph
+            words.add(word(run.subList(from, to)));
+            from = to;
+        }
+        words.add(word(run.subList(from, run.size())));
+    }
+
+    private static TableDetector.Word word(List<TextPosition> letters) {
+        StringBuilder text = new StringBuilder();
+        double height = 1;
+        for (TextPosition p : letters) {
+            text.append(p.getUnicode());
+            height = Math.max(height, p.getHeightDir());
+        }
+        TextPosition first = letters.getFirst();
+        TextPosition last = letters.getLast();
         double x = first.getXDirAdj();
         double right = last.getXDirAdj() + last.getWidthDirAdj();
-        double height = word.stream().mapToDouble(TextPosition::getHeightDir).max().orElse(first.getHeightDir());
-        words.add(new TableDetector.Word(text.toString(), x, first.getYDirAdj(), Math.max(1, right - x), Math.max(1, height)));
+        return new TableDetector.Word(text.toString(), x, first.getYDirAdj(), Math.max(1, right - x), height);
     }
 
     /** One page as a PNG, at {@link #OCR_DPI}. */

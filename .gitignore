@@ -17,3 +17,7 @@ data/cache/
 # benchmark datasets downloaded by benchmark/fetch_datasets.py
 benchmark/data/
 benchmark/target/
+__pycache__/
+
+# output of "just try"
+/value-object-out/
