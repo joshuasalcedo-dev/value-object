@@ -95,4 +95,9 @@ java --enable-native-access=ALL-UNNAMED -cp $cp io.joshuasalcedo.valueobject.ben
 
 # 5. Run JMH microbenchmarks with GC allocation profiler
 java -cp $cp org.openjdk.jmh.Main ValueObjectJmh -prof gc -rff benchmark\target\jmh-results.json -rf json
+
+# 6. Optional: Run hybrid deterministic + remote/local Ollama benchmark
+.\benchmark\run-ollama-hybrid.ps1 -OllamaUrl http://<server-ip>:11434 -ListModels
+.\benchmark\run-ollama-hybrid.ps1 -OllamaUrl http://<server-ip>:11434 -Model <vision-model> -Dataset sroie -Limit 20
+# Add -TextOnly for non-vision models (sends OCR text only), or -Mode always to compare every receipt.
 ```
