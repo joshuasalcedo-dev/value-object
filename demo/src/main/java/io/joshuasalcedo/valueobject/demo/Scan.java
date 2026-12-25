@@ -45,8 +45,8 @@ import java.util.stream.Stream;
  */
 final class Scan {
 
-    static final Set<String> IMAGES = Set.of("png", "jpg", "jpeg", "tif", "tiff", "bmp");
-    static final Set<String> TEXTS = Set.of("txt", "tsv", "text");
+    static final Set<String> IMAGES = Set.of("png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp", "gif");
+    static final Set<String> TEXTS = Set.of("txt", "tsv", "text", "csv", "md", "json", "log");
     static final Set<String> PDFS = Set.of("pdf");
 
     /** Pages read with OCR at the same time: half the processors, so the computer stays usable. */
@@ -165,8 +165,7 @@ final class Scan {
     /**
      * @param chosen files, and folders to look in
      * @param deep   whether to look in subfolders too
-     * @return the files that can be read, in name order for a folder; when a folder has a document both as an image and
-     *         as text (the same name), the text is taken and the image skipped
+     * @return every readable file in sorted order
      */
     static List<Path> list(List<Path> chosen, boolean deep) throws IOException {
         List<Path> out = new ArrayList<>();
@@ -175,12 +174,9 @@ final class Scan {
                 if (readable(path)) out.add(path);
                 continue;
             }
-            Map<Path, Path> byStem = new LinkedHashMap<>();
             try (Stream<Path> s = deep ? Files.walk(path) : Files.list(path)) {
-                s.filter(Files::isRegularFile).filter(Scan::readable).sorted()
-                        .forEach(f -> byStem.merge(f.resolveSibling(stem(f)), f, (a, b) -> rank(b) < rank(a) ? b : a));
+                s.filter(Files::isRegularFile).filter(Scan::readable).sorted().forEach(out::add);
             }
-            out.addAll(byStem.values());
         }
         return out;
     }
@@ -239,7 +235,10 @@ final class Scan {
                 listener.page(file, page.number(), pages, pageTables, pageValues);
             };
             switch (source) {
-                case "OCR" -> keep.read(textPage(ocr(0).orElseGet(Ocr::english).text(file)), 1);
+                case "OCR" -> keep.read(textPage(ocr(0)
+                        .orElseThrow(() -> new IllegalStateException(
+                                "No eng.traineddata found (checked TESSDATA_PREFIX, standard folders, and ~/.tessdata)"))
+                        .text(file)), 1);
                 case "PDF" -> readPdf(file, keep, stopped);
                 default -> keep.read(textPage(Layout.text(Files.readString(file, StandardCharsets.UTF_8))), 1);
             }
@@ -318,7 +317,13 @@ final class Scan {
 
     /** A worker's own OCR, opened when it is first needed; none when this machine has no language data. */
     private Optional<Ocr> ocr(int worker) {
-        if (ocrs[worker] == null && Ocr.findTessdata("eng").isPresent()) ocrs[worker] = Ocr.english();
+        if (ocrs[worker] == null) {
+            Optional<Path> dir = Ocr.findTessdata("eng").or(() -> {
+                Path fallback = Path.of(System.getProperty("user.home"), ".tessdata");
+                return Files.isRegularFile(fallback.resolve("eng.traineddata")) ? Optional.of(fallback) : Optional.empty();
+            });
+            dir.ifPresent(d -> ocrs[worker] = Ocr.open(d, "eng"));
+        }
         return Optional.ofNullable(ocrs[worker]);
     }
 
@@ -336,12 +341,6 @@ final class Scan {
         } catch (IOException e) {
             System.err.println("Could not delete " + store + ": " + e.getMessage());
         }
-    }
-
-    /** Text first, then a PDF, then an image: the cheapest faithful copy of a document wins. */
-    private static int rank(Path p) {
-        String e = ext(p);
-        return TEXTS.contains(e) ? 0 : PDFS.contains(e) ? 1 : 2;
     }
 
     static String ext(Path p) {

@@ -126,6 +126,7 @@ public class DemoApp extends Application {
     public void start(Stage stage) {
         this.stage = stage;
         readArgs(getParameters().getRaw());
+        deep.setSelected(true);
         Application.setUserAgentStylesheet(THEMES.get(theme).get().getUserAgentStylesheet());
 
         BorderPane root = new BorderPane();
@@ -211,6 +212,7 @@ public class DemoApp extends Application {
                 item("Documents (CSV)", "documents.csv", out -> out.write(Csv.of(documentRows()))),
                 item("Line items (CSV)", "line-items.csv", out -> out.write(Csv.of(lineItemRows()))),
                 item("Values found (CSV)", "values.csv", out -> out.write(Csv.of(foundRows()))),
+                item("Annotations (CSV)", "annotations.csv", out -> out.write(Csv.of(annotationRows()))),
                 item("Everything (JSON)", "documents.json", this::writeJson));
 
         ComboBox<String> themes = new ComboBox<>();
@@ -261,7 +263,8 @@ public class DemoApp extends Application {
             out.write(comma);
             out.write(Json.pretty(Map.of("file", r.name(), "kind", r.kind(), "document", r.document().map(d -> (Object) d).orElse(""),
                     "tables", r.tables().stream().map(Scan.TableRef::load).toList(),
-                    "found", r.values().stream().map(Scan.Value::found).toList())));
+                    "found", r.values().stream().map(Scan.Value::found).toList(),
+                    "annotations", explore == null ? Map.of() : explore.annotationsFor(r.file()))));
             comma = ",\n";
         }
         out.write("\n]\n");
@@ -416,8 +419,14 @@ public class DemoApp extends Application {
         refresh.stop();
         refreshNow();
         long docs = results.stream().filter(r -> r.document().isPresent()).count();
+        long errors = results.stream().filter(r -> !r.error().isEmpty()).count();
+        String errorNote = errors > 0 ? " · " + errors + " errors (see Files tab)" : "";
         say((results.size() < total ? "Stopped. Read " + results.size() + " of " + total : "Read " + total) + " files: "
-                + docs + " bills, invoices and receipts, " + counts() + ".");
+                + docs + " bills, invoices and receipts, " + counts() + errorNote + ".");
+        if (screenshots == null && values.isEmpty() && !results.isEmpty()) {
+            tabs.getTabs().stream().filter(t -> "Files".equals(t.getText())).findFirst()
+                    .ifPresent(t -> tabs.getSelectionModel().select(t));
+        }
         // what was left unread can be added again
         total = results.size();
         known.retainAll(results.stream().map(r -> r.file().toAbsolutePath().normalize()).collect(Collectors.toSet()));
@@ -434,6 +443,7 @@ public class DemoApp extends Application {
 
     // ── what was read ─────────────────────────────────────────────────────
 
+    private Explore explore;
     private Sheets.Live documentSheet;
     private Sheets.Live lineItemSheet;
     private Sheets.Live foundSheet;
@@ -441,6 +451,9 @@ public class DemoApp extends Application {
     private int charted;
 
     private void showSheets() {
+        explore = screenshots != null
+                ? new Explore(screenshots.resolve(".demo-annotations.json"))
+                : new Explore();
         documentSheet = new Sheets.Live(
                 List.of("File", "Kind", "Number", "Date", "Due / paid", "Issuer", "Customer", "Currency", "Subtotal",
                         "Tax", "Total", "Lines", "Terms / method"),
@@ -455,10 +468,11 @@ public class DemoApp extends Application {
         charts.setFitToWidth(true);
         charted = -1;
         tabs.getTabs().setAll(
+                tab("Search & Annotate", Feather.SEARCH, explore),
                 tab("Documents", Feather.FILE_TEXT, documentSheet),
                 tab("Line items", Feather.LIST, lineItemSheet),
                 tab("Tables", Feather.GRID, tables()),
-                tab("Values found", Feather.SEARCH, foundSheet),
+                tab("Values found", Feather.TAG, foundSheet),
                 tab("Files", Feather.FOLDER, files()),
                 tab("Analysis", Feather.BAR_CHART_2, charts));
         refresh.setOnFinished(e -> refreshNow());
@@ -472,6 +486,7 @@ public class DemoApp extends Application {
 
     private void refreshNow() {
         tiles.getChildren().setAll(Analysis.tiles(results, values.size()));
+        if (explore != null) explore.refresh(results, values);
         documentSheet.show(documentRows());
         lineItemSheet.show(lineItemRows());
         foundSheet.show(foundRows());
@@ -518,6 +533,10 @@ public class DemoApp extends Application {
             });
         }
         return rows;
+    }
+
+    private List<List<?>> annotationRows() {
+        return explore == null ? List.of() : explore.annotationRows();
     }
 
     private List<List<?>> foundRows() {
@@ -628,7 +647,7 @@ public class DemoApp extends Application {
     }
 
     /** The file itself when it is an image, else an image of the same name beside it. */
-    private static Optional<Path> picture(Path file) {
+    static Optional<Path> picture(Path file) {
         if (Scan.IMAGES.contains(Scan.ext(file))) return Optional.of(file);
         for (String ext : Scan.IMAGES) {
             Path p = file.resolveSibling(Scan.stem(file) + "." + ext);
@@ -639,31 +658,73 @@ public class DemoApp extends Application {
 
     // ── screenshots ───────────────────────────────────────────────────────
 
-    /** Saves the window with each tab showing, then quits: for the README. */
+    /** Runs a clean 8-frame walkthrough (all real data from opened files) and saves PNGs, then quits. */
     private void takeScreenshots() {
-        showBiggest.run();
-        List<Tab> all = List.copyOf(tabs.getTabs());
-        shoot(all, 0);
+        if (showBiggest != null) showBiggest.run();
+        List<Runnable> steps = List.of(
+                () -> {
+                    selectTab("Search & Annotate");
+                    if (explore != null) explore.setSearchText("");
+                },
+                () -> {
+                    selectTab("Search & Annotate");
+                    if (explore != null) explore.setSearchText("financial");
+                },
+                () -> {
+                    selectTab("Search & Annotate");
+                    if (explore != null) explore.demoAnnotateSelected("verified-expense", "OCR verified from receipt image");
+                },
+                () -> {
+                    if (explore != null) explore.setSearchText("");
+                    selectTab("Documents");
+                },
+                () -> selectTab("Line items"),
+                () -> {
+                    if (showBiggest != null) showBiggest.run();
+                    selectTab("Tables");
+                },
+                () -> selectTab("Files"),
+                () -> selectTab("Analysis")
+        );
+        List<String> names = List.of(
+                "01-search-all.png",
+                "02-search-financial.png",
+                "03-search-annotated.png",
+                "04-documents.png",
+                "05-line-items.png",
+                "06-tables.png",
+                "07-files-ocr.png",
+                "08-analysis.png"
+        );
+        shootStep(steps, names, 0);
     }
 
-    private void shoot(List<Tab> all, int i) {
-        if (i >= all.size()) {
+    private void selectTab(String name) {
+        tabs.getTabs().stream().filter(t -> name.equals(t.getText())).findFirst()
+                .ifPresent(t -> tabs.getSelectionModel().select(t));
+    }
+
+    private void shootStep(List<Runnable> steps, List<String> names, int i) {
+        if (i >= steps.size()) {
+            try {
+                Files.deleteIfExists(screenshots.resolve(".demo-annotations.json"));
+            } catch (IOException ignored) {}
             Platform.exit();
             return;
         }
-        tabs.getSelectionModel().select(all.get(i));
-        PauseTransition settle = new PauseTransition(Duration.millis(900));
+        steps.get(i).run();
+        PauseTransition settle = new PauseTransition(Duration.millis(1100));
         settle.setOnFinished(e -> {
             try {
                 Files.createDirectories(screenshots);
-                String name = "demo-" + all.get(i).getText().toLowerCase().replace(' ', '-') + ".png";
                 var image = stage.getScene().snapshot(null);
-                ImageIO.write(SwingFXUtils.fromFXImage(image, null), "png", screenshots.resolve(name).toFile());
-                System.out.println("Saved " + screenshots.resolve(name));
+                Path out = screenshots.resolve(names.get(i));
+                ImageIO.write(SwingFXUtils.fromFXImage(image, null), "png", out.toFile());
+                System.out.println("Saved " + out);
             } catch (IOException ex) {
                 System.err.println("Could not save a screenshot: " + ex.getMessage());
             }
-            shoot(all, i + 1);
+            shootStep(steps, names, i + 1);
         });
         settle.play();
     }
