@@ -13,3 +13,7 @@ allCountries.txt
 
 # data/ downloads (re-downloaded and checked against data/sources.properties)
 data/cache/
+
+# benchmark datasets downloaded by benchmark/fetch_datasets.py
+benchmark/data/
+benchmark/target/
